@@ -808,8 +808,8 @@ func TestRecordedBalanceQuota(t *testing.T) {
 	if err != nil || q.Subscription == nil || q.Subscription.Plan != "ZCODE GLOBAL BUILD" || q.Subscription.TierName != "Gift" {
 		t.Fatal("recorded balance subscription not normalized")
 	}
-	if len(q.Groups) != 1 || len(q.Groups[0].Buckets) != 1 || q.Groups[0].Buckets[0].Window != "ZCODE GLOBAL BUILD · glm-5.3-flash" || q.Groups[0].Buckets[0].RemainingFraction != 299998296.0/300000000 {
-		t.Fatal("recorded balance bucket not normalized")
+	if len(q.Groups) != 1 || q.Groups[0].DisplayName != "" || len(q.Groups[0].Buckets) != 1 || q.Groups[0].Buckets[0].Window != "ZCODE GLOBAL BUILD · glm-5.3-flash (9h)" || q.Groups[0].Buckets[0].RemainingFraction != 299998296.0/300000000 {
+		t.Fatalf("recorded balance bucket not normalized: %+v", q.Groups)
 	}
 }
 
@@ -881,7 +881,7 @@ func TestQuotaNormalizedFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if q.Subscription == nil || q.Subscription.Plan != "Coding Pro" || q.Subscription.TierName != "Coding Plan" || len(q.Groups) != 1 || q.Groups[0].DisplayName != "ZCode" {
+	if q.Subscription == nil || q.Subscription.Plan != "Coding Pro" || q.Subscription.TierName != "Coding Plan" || len(q.Groups) != 1 || q.Groups[0].DisplayName != "" {
 		t.Fatalf("unexpected quota shape")
 	}
 	buckets := q.Groups[0].Buckets
@@ -889,21 +889,15 @@ func TestQuotaNormalizedFixture(t *testing.T) {
 		t.Fatalf("bucket count %d", len(buckets))
 	}
 	paid := buckets[:3]
-	if paid[0].Window != "5h" || paid[0].RemainingFraction != 0.8 || paid[0].Description != "Coding Plan 5-hour window" || paid[1].Window != "Weekly" || paid[1].RemainingFraction != 0.4 || paid[1].Description != "Coding Plan weekly window" || !strings.Contains(paid[2].Description, "not a model limit") {
-		t.Fatal("wrong paid quota")
+	if paid[0].Window != "5h" || paid[0].RemainingFraction != 0.8 || paid[0].Description != "Coding Plan 5-hour window · 1 reset available" || paid[1].Window != "Weekly" || paid[1].RemainingFraction != 0.4 || paid[1].Description != "Coding Plan weekly window · 1 reset available" || !strings.Contains(paid[2].Description, "not a model limit") {
+		t.Fatalf("wrong paid quota: %+v", paid)
 	}
 	gift := buckets[3:]
 	if len(gift) != 2 || gift[0].RemainingFraction != 0.75 || !strings.HasPrefix(gift[0].Description, "75 / 100 tokens left") || gift[1].RemainingFraction != 0 || !strings.Contains(gift[1].Description, "未开始") {
 		t.Fatal("wrong gift quota")
 	}
-	metrics := map[string]float64{}
-	for _, m := range q.Summary {
-		metrics[m.Key] = m.Value
-	}
-	for k, v := range map[string]float64{"five_hour_resets": 1, "weekly_resets": 1, "gift_tokens_remaining": 75, "pending_claims": 2} {
-		if metrics[k] != v {
-			t.Errorf("metric %s=%v expected %v", k, metrics[k], v)
-		}
+	if len(q.Summary) != 1 || q.Summary[0].Key != "pending_claims" || q.Summary[0].Value != 2 {
+		t.Errorf("unexpected summary: %+v", q.Summary)
 	}
 }
 func TestModelsFromVendorCatalogAndGiftBalance(t *testing.T) {

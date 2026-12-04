@@ -38,11 +38,11 @@ func TestQuotaGiftWindowsHideOpaquePlanNames(t *testing.T) {
 		plan   string
 		window string
 	}{
-		{name: "human plan name is kept", plan: "ZCODE GLOBAL BUILD", window: "ZCODE GLOBAL BUILD · glm-5.3-flash"},
-		{name: "activation code falls back to the gift role", plan: "act-20261105-316", window: "Gift · glm-5.3-flash"},
-		{name: "uuid falls back to the gift role", plan: "3f2a6c1e-1234-4abc-9def-0123456789ab", window: "Gift · glm-5.3-flash"},
-		{name: "hex id falls back to the gift role", plan: "8f7c2d1e6a4b9c0d", window: "Gift · glm-5.3-flash"},
-		{name: "bare number falls back to the gift role", plan: "20261105", window: "Gift · glm-5.3-flash"},
+		{name: "human plan name is kept", plan: "ZCODE GLOBAL BUILD", window: "ZCODE GLOBAL BUILD · glm-5.3-flash (1h)"},
+		{name: "activation code falls back to the gift role", plan: "act-20261105-316", window: "Gift · glm-5.3-flash (1h)"},
+		{name: "uuid falls back to the gift role", plan: "3f2a6c1e-1234-4abc-9def-0123456789ab", window: "Gift · glm-5.3-flash (1h)"},
+		{name: "hex id falls back to the gift role", plan: "8f7c2d1e6a4b9c0d", window: "Gift · glm-5.3-flash (1h)"},
+		{name: "bare number falls back to the gift role", plan: "20261105", window: "Gift · glm-5.3-flash (1h)"},
 	}
 	now := time.Now().Unix()
 	for _, c := range cases {
@@ -51,8 +51,11 @@ func TestQuotaGiftWindowsHideOpaquePlanNames(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(resp.Groups) != 1 || resp.Groups[0].DisplayName != "ZCode" || len(resp.Groups[0].Buckets) != 1 {
+			if len(resp.Groups) != 1 || resp.Groups[0].DisplayName != "" || len(resp.Groups[0].Buckets) != 1 {
 				t.Fatalf("groups = %+v", resp.Groups)
+			}
+			if len(resp.Summary) != 0 {
+				t.Fatalf("expected no duplicate summary rows when pending_claims=0, got %+v", resp.Summary)
 			}
 			bucket := resp.Groups[0].Buckets[0]
 			if bucket.Window != c.window {
@@ -147,19 +150,25 @@ func TestQuotaSummaryKeysAreUniqueAndStable(t *testing.T) {
 		}
 		values[m.Key] = m.Value
 	}
-	for k, want := range map[string]float64{"five_hour_resets": 1, "weekly_resets": 1, "gift_tokens_remaining": 75, "pending_claims": 2} {
+	for k, want := range map[string]float64{"pending_claims": 2} {
 		if got, ok := values[k]; !ok || got != want {
 			t.Errorf("summary %s = %v (present %v), want %v", k, got, ok, want)
 		}
 	}
-	if len(q.Groups) != 1 {
+	if len(values) != 1 {
+		t.Errorf("unexpected extra summary metrics: %+v", q.Summary)
+	}
+	if len(q.Groups) != 1 || q.Groups[0].DisplayName != "" {
 		t.Fatalf("groups = %+v", q.Groups)
 	}
-	// The 5h and weekly buckets come from percentages; their descriptions must
-	// not claim a token total.
+	// The 5h and weekly buckets come from percentages; their descriptions fold in
+	// available resets and must not claim a token total.
 	for _, b := range q.Groups[0].Buckets {
 		if (b.Window == "5h" || b.Window == "Weekly") && strings.Contains(b.Description, "/") {
 			t.Errorf("%s description invents an amount: %q", b.Window, b.Description)
+		}
+		if (b.Window == "5h" || b.Window == "Weekly") && !strings.Contains(b.Description, "1 reset available") {
+			t.Errorf("%s description missing folded reset count: %q", b.Window, b.Description)
 		}
 	}
 }

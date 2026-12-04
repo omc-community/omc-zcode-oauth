@@ -21,16 +21,55 @@ func secondsTime(v number) string {
 func metric(k, label, unit string, value float64) pluginapi.QuotaMetric {
 	return pluginapi.QuotaMetric{Key: k, Label: label, Value: value, Unit: unit, Format: "number"}
 }
+func formatResetCount(n int) string {
+	if n == 1 {
+		return "1 reset available"
+	}
+	return fmt.Sprintf("%d resets available", n)
+}
+
+func giftWindowSpanSuffix(p planInfo, x giftBucket) string {
+	var sec float64
+	switch {
+	case x.PeriodStart.Known && x.PeriodEnd.Known && x.PeriodEnd.Value > x.PeriodStart.Value:
+		sec = x.PeriodEnd.Value - x.PeriodStart.Value
+	case p.Starts.Known && x.Expires.Known && x.Expires.Value > p.Starts.Value:
+		sec = x.Expires.Value - p.Starts.Value
+	case p.Starts.Known && p.Ends.Known && p.Ends.Value > p.Starts.Value:
+		sec = p.Ends.Value - p.Starts.Value
+	default:
+		return ""
+	}
+	if sec >= 86400 {
+		days := int(math.Round(sec / 86400))
+		if days == 1 {
+			return " (1 day)"
+		}
+		if days > 1 && days <= 366 {
+			return fmt.Sprintf(" (%d days)", days)
+		}
+		return ""
+	}
+	if sec >= 3600 {
+		hours := int(math.Round(sec / 3600))
+		if hours >= 1 && hours <= 744 {
+			return fmt.Sprintf(" (%dh)", hours)
+		}
+	}
+	return ""
+}
+
 func quotaFetch(req pluginapi.QuotaFetchRequest, sender httpSender) (pluginapi.QuotaFetchResponse, error) {
 	c, err := readCredential(req.StorageJSON)
 	if err != nil {
 		return pluginapi.QuotaFetchResponse{}, err
 	}
 	out := pluginapi.QuotaFetchResponse{}
-	// OMC renders a bucket as "<group display name> · <window>" and prints the
-	// bucket description beneath it, so the group carries the product, each
-	// window names its own pool, and the description carries the exact amounts.
-	group := pluginapi.QuotaGroup{DisplayName: "ZCode"}
+	// Leave DisplayName empty so hosts display clean window labels without
+	// repeating the credential provider header, and fold reset counts into the
+	// matching window descriptions instead of Summary (where "5h resets" and
+	// "Weekly resets" would render as extra progressless window cards).
+	group := pluginapi.QuotaGroup{}
 	if c.Plan != "" {
 		tier := "Coding Plan"
 		if c.Key == "" {
@@ -118,7 +157,14 @@ func quotaFetch(req pluginapi.QuotaFetchRequest, sender httpSender) (pluginapi.Q
 							w++
 						}
 					}
-					out.Summary = append(out.Summary, metric("five_hour_resets", "5h resets", "", float64(f)), metric("weekly_resets", "Weekly resets", "", float64(w)))
+					for i := range group.Buckets {
+						switch group.Buckets[i].Window {
+						case "5h":
+							group.Buckets[i].Description += " · " + formatResetCount(f)
+						case "Weekly":
+							group.Buckets[i].Description += " · " + formatResetCount(w)
+						}
+					}
 				}
 			}
 		}
@@ -129,8 +175,6 @@ func quotaFetch(req pluginapi.QuotaFetchRequest, sender httpSender) (pluginapi.Q
 			if balance.ServerTime.Known {
 				out.ServerTimeOffsetMs = int64(balance.ServerTime.Value*1000) - time.Now().UnixMilli()
 			}
-			total := float64(0)
-			allKnown := true
 			for _, x := range balance.Balances {
 				for _, p := range balance.Plans {
 					if !samePlan(p, x) {
@@ -148,13 +192,6 @@ func quotaFetch(req pluginapi.QuotaFetchRequest, sender httpSender) (pluginapi.Q
 					if !remaining.Known && x.Total.Known && x.Used.Known {
 						remaining = number{Value: x.Total.Value - x.Used.Value, Known: true}
 					}
-					if active {
-						if remaining.Known {
-							total += math.Max(0, remaining.Value)
-						} else {
-							allKnown = false
-						}
-					}
 					if !x.Total.Known || x.Total.Value <= 0 || !remaining.Known {
 						continue
 					}
@@ -167,13 +204,11 @@ func quotaFetch(req pluginapi.QuotaFetchRequest, sender httpSender) (pluginapi.Q
 						fraction = 0
 						desc += "; 未开始"
 					}
+					span := giftWindowSpanSuffix(p, x)
 					for _, model := range bucketModels(x) {
-						group.Buckets = append(group.Buckets, pluginapi.QuotaBucket{Window: displayPlanName(p.Name) + " · " + model, RemainingFraction: fraction, ResetTime: secondsTime(x.Expires), Description: desc})
+						group.Buckets = append(group.Buckets, pluginapi.QuotaBucket{Window: displayPlanName(p.Name) + " · " + model + span, RemainingFraction: fraction, ResetTime: secondsTime(x.Expires), Description: desc})
 					}
 				}
-			}
-			if allKnown {
-				out.Summary = append(out.Summary, metric("gift_tokens_remaining", "Gift tokens remaining", "tokens", total))
 			}
 			if out.Subscription == nil && balance.activePlanName() != "" {
 				out.Subscription = &pluginapi.QuotaSubscription{Plan: balance.activePlanName(), TierName: "Gift"}
@@ -193,7 +228,9 @@ func quotaFetch(req pluginapi.QuotaFetchRequest, sender httpSender) (pluginapi.Q
 						n++
 					}
 				}
-				out.Summary = append(out.Summary, metric("pending_claims", "Plans to claim", "", float64(n)))
+				if n > 0 {
+					out.Summary = append(out.Summary, metric("pending_claims", "Plans to claim", "", float64(n)))
+				}
 			}
 		}
 	}

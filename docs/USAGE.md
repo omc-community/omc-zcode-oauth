@@ -223,9 +223,10 @@ POST /v0/management/quota/fetch
 {"auth_index":"<auth index>"}
 ```
 
-The response contains the subscription, 5-hour and weekly Coding Plan windows,
-MCP usage as an informational bucket, live and pending gift buckets, personal
-reset counts, remaining gift tokens, pending claims and server-time offset.
+The response contains the subscription, 5-hour and weekly Coding Plan windows
+(with personal reset counts folded into each window description), MCP usage as an
+informational bucket, live and pending gift buckets annotated with their window
+span, non-zero pending claims in `summary`, and server-time offset.
 Quota reads retain the credential's known subscription if an optional endpoint
 is unavailable. Resets stay on the vendor website.
 
