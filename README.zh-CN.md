@@ -116,7 +116,7 @@ plugins:
 | `site` | 枚举 | `zai` | 未指定入口时的兜底门户：`zai`、`bigmodel` |
 | `mode` | 枚举 | `own` | `own`、`team` |
 | `max_concurrency` | 整数 | `3` | 每凭证 1–100 个并发请求 |
-| `app_version` | 字符串 | `3.16.3` | ZCode 客户端版本 |
+| `app_version` | 字符串 | `4.1.2` | ZCode 客户端版本 |
 | `team_language` | 枚举 | `en` | `zh`、`en` |
 | `public_base_url` | 字符串 | 空 | 兼容旧配置的 URL，仍校验但不用于原生 OAuth |
 
@@ -160,7 +160,7 @@ go/                  Go/cgo 插件实现与测试
 docs/USAGE.md        部署安装与使用指南
 ```
 
-Go 实现独立于面板。ZCode 提示词兼容性数据取自官方 ZCode `v3.14.3` 源码；
+Go 实现独立于面板。ZCode 提示词兼容性数据取自官方 ZCode `v4.1.2` 发行包；
 参见 [NOTICE.md](NOTICE.md)。
 
 ## 许可证

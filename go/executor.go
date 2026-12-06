@@ -139,7 +139,7 @@ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPl
 	if blocked {
 		return plan, pluginabi.NewError("force_cooldown", "ZCode account blocked by risk control (3012); contact ZCode support", 403)
 	}
-	model := strings.TrimSpace(req.Model)
+	model := canonicalModelName(req.Model)
 	if model == "" {
 		return plan, pluginabi.NewError("invalid_request", "model is required", 400)
 	}
@@ -243,11 +243,31 @@ func errorCode(raw []byte) string {
 	}
 	return ""
 }
+
+// emptyGatewayEnvelope reports a 2xx vendor wrapper (such as {"code":0,"msg":""})
+// that carries no Anthropic message payload. Legacy client versions hit this
+// silent short-circuit on ZCode's edge gateway instead of an HTTP error.
+func emptyGatewayEnvelope(raw []byte, code string) bool {
+	if code != "0" {
+		return false
+	}
+	var d map[string]json.RawMessage
+	if json.Unmarshal(raw, &d) != nil {
+		return false
+	}
+	_, hasType := d["type"]
+	_, hasContent := d["content"]
+	return !hasType && !hasContent
+}
+
 func classify(status int, headers http.Header, body []byte) disposition {
 	lower := strings.ToLower(string(body))
 	code := errorCode(body)
 	if strings.Contains(lower, "errors.aliyun.com") {
 		return disposition{Code: "request_scoped", Status: 400, Message: fmt.Sprintf("Aliyun WAF blocked the network/IP (upstream HTTP %d)", status)}
+	}
+	if status == 405 && code == "3012" && strings.Contains(lower, "unsupported client") {
+		return disposition{Code: "unsupported_client", Status: 400, Message: "ZCode rejected the client version or prompt signature (3012); check app_version"}
 	}
 	if (status == 405 && code == "3012") || strings.Contains(lower, "unusual activity") {
 		return disposition{Code: "force_cooldown", Status: 403, Message: "ZCode account blocked by risk control (3012); contact ZCode support", Risk: true}
@@ -263,6 +283,9 @@ func classify(status int, headers http.Header, body []byte) disposition {
 	}
 	if status >= 400 {
 		return disposition{Code: "upstream_error", Status: status, Message: fmt.Sprintf("ZCode upstream failed (HTTP %d, code %s)", status, code)}
+	}
+	if emptyGatewayEnvelope(body, code) {
+		return disposition{Code: "empty_response", Status: 502, Message: "ZCode upstream returned an empty response envelope"}
 	}
 	return disposition{}
 }

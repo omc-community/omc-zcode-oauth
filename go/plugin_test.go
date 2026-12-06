@@ -49,7 +49,15 @@ func osStatMode(path string) (os.FileMode, error) {
 }
 
 func TestEmbeddedPromptHashes(t *testing.T) {
-	cases := map[string]struct{ text, want string }{"cli": {prompt.CliPrefix, "46dd360a22c87a92"}, "stable0": {prompt.StableSections[0], "3f21ff9a88a03a76"}, "stable1": {prompt.StableSections[1], "39a1e86c93452c01"}, "before": {prompt.BeforeEnvironment, "bbdc66b399d297ff"}, "after": {prompt.AfterEnvironment, "1732b7f098a925d7"}}
+	cases := map[string]struct{ text, want string }{
+		"cli":       {prompt.CliPrefix, "7779642ea44a4696"},
+		"identity":  {prompt.Identity, "00cdd3396071ffbf"},
+		"dynamic0":  {prompt.DynamicSections[0], "7d843753f3adae93"},
+		"dynamic1":  {prompt.DynamicSections[1], "406a0480d88086cd"},
+		"dynamic2":  {prompt.DynamicSections[2], "1e5fddd219170280"},
+		"dynamic3":  {prompt.DynamicSections[3], "6725e50b481e213a"},
+		"untrusted": {prompt.Environment.UntrustedLine, "2eb4e85cb1768f1b"},
+	}
 	for name, c := range cases {
 		sum := sha256.Sum256([]byte(c.text))
 		if got := hex.EncodeToString(sum[:8]); got != c.want {
@@ -552,7 +560,7 @@ func TestGiftRequestWrapperAndPaidRoute(t *testing.T) {
 	}}
 	c := credential{Site: "bigmodel", JWT: "session.fake", Device: "00000000-0000-4000-8000-000000000001", UID: "uid"}
 	payload := []byte(`{"model":"GLM-5.3-Flash","system":[{"type":"text","text":"agent rules"}],"messages":[{"role":"user","content":[{"type":"text","text":"hello","cache_control":{"type":"ephemeral"}},{"type":"text","text":"last"}]}],"tools":[{"name":"Bash","cache_control":{"type":"ephemeral"}}],"max_tokens":100}`)
-	req := pluginapi.ExecutorRequest{AuthID: "fixture", Model: "GLM-5.3-Flash", Payload: payload, StorageJSON: storage(c), Headers: http.Header{"Anthropic-Beta": {"bad"}, "X-Session-Id": {"conversation"}}, Query: url.Values{"beta": {"true"}}}
+	req := pluginapi.ExecutorRequest{AuthID: "fixture", Model: "glm-5.3-flash", Payload: payload, StorageJSON: storage(c), Headers: http.Header{"Anthropic-Beta": {"bad"}, "X-Session-Id": {"conversation"}}, Query: url.Values{"beta": {"true"}}}
 	plan, err := prepareRequest(req, sender)
 	if err != nil {
 		t.Fatal(err)
@@ -560,24 +568,28 @@ func TestGiftRequestWrapperAndPaidRoute(t *testing.T) {
 	if !plan.Gift || plan.HTTP.URL != zcodeRoot+"/api/v1/zcode-plan/anthropic/v1/messages" || strings.Contains(plan.HTTP.URL, "?") {
 		t.Fatalf("bad gift route")
 	}
-	if plan.HTTP.Headers.Get("Anthropic-Beta") != "" || len(plan.HTTP.Headers) != 19 {
-		t.Fatalf("gift headers count=%d leaked_beta=%v", len(plan.HTTP.Headers), plan.HTTP.Headers.Get("Anthropic-Beta") != "")
+	if plan.HTTP.Headers.Get("Anthropic-Beta") != "" || plan.HTTP.Headers.Get("X-Query-Id") == "" || len(plan.HTTP.Headers) != 20 {
+		t.Fatalf("gift headers count=%d leaked_beta=%v query_id=%q", len(plan.HTTP.Headers), plan.HTTP.Headers.Get("Anthropic-Beta") != "", plan.HTTP.Headers.Get("X-Query-Id"))
 	}
 	var body map[string]any
 	if json.Unmarshal(plan.HTTP.Body, &body) != nil {
 		t.Fatal("invalid body")
 	}
-	if body["model"] != "GLM-5.3-Flash" {
-		t.Fatal("gift model changed")
+	if body["model"] != "GLM-5.3-Flash" || plan.Model != "GLM-5.3-Flash" {
+		t.Fatalf("gift model = %v plan.Model = %q, want canonical GLM-5.3-Flash", body["model"], plan.Model)
 	}
 	system := body["system"].([]any)
-	if len(system) != 3 || asMap(system[0])["text"] != prompt.CliPrefix || asMap(system[1])["text"] != strings.Join(prompt.StableSections, "\n\n") || !strings.Contains(asMap(system[2])["text"].(string), "agent rules") {
+	if _, cached := asMap(system[0])["cache_control"]; cached {
+		t.Fatal("cli prefix must not carry cache_control in v4")
+	}
+	if len(system) != 3 || asMap(system[0])["text"] != prompt.CliPrefix || asMap(system[1])["text"] != prompt.Identity || !strings.Contains(asMap(system[2])["text"].(string), "agent rules") {
 		t.Fatal("wrong system blocks")
 	}
 	messages := body["messages"].([]any)
 	prefix := asMap(messages[0])
-	if prefix["role"] != "user" || !strings.Contains(asMap(prefix["content"].([]any)[0])["text"].(string), "<system-reminder>") {
-		t.Fatal("missing system reminder")
+	reminders := prefix["content"].([]any)
+	if prefix["role"] != "user" || len(reminders) != 3 || !strings.Contains(asMap(reminders[0])["text"].(string), "<system-reminder>") || !strings.Contains(asMap(reminders[1])["text"].(string), "account:bigmodel-start-plan/GLM-5.3-Flash") {
+		t.Fatalf("wrong system reminders: %#v", reminders)
 	}
 	last := asMap(messages[1])["content"].([]any)
 	if _, ok := asMap(last[0])["cache_control"]; ok {
@@ -619,6 +631,8 @@ func TestErrorClassification(t *testing.T) {
 		{"quota", 200, `{"error":{"code":1005}}`, "quota_exhausted", 429, false, false, true},
 		{"generic 429", 429, `{}`, "quota_exhausted", 429, false, false, true},
 		{"risk", 405, `{"code":3012}`, "force_cooldown", 403, false, true, false},
+		{"unsupported client", 405, `{"code":3012,"msg":"Unsupported client. Please use the official ZCode client."}`, "unsupported_client", 400, false, false, false},
+		{"empty envelope", 200, `{"code":0,"msg":"","logid":"20261206094640"}`, "empty_response", 502, false, false, false},
 		{"unusual", 403, `{"message":"unusual activity"}`, "force_cooldown", 403, false, true, false},
 		{"WAF", 403, `<html>errors.aliyun.com</html>`, "request_scoped", 400, false, false, false},
 		{"5xx", 503, `{}`, "upstream_error", 503, false, false, false},
@@ -761,6 +775,38 @@ func TestRiskResponseNeverRetriedAndBlocksOtherModels(t *testing.T) {
 	req.Model = "model-b"
 	if _, err := execute(req, sender); err == nil || calls != 1 {
 		t.Fatalf("risk response reached the upstream again: calls=%d", calls)
+	}
+}
+
+func TestUnsupportedClientAndEmptyEnvelopeDoNotBlockAccount(t *testing.T) {
+	dir := t.TempDir()
+	setAuthDir(dir)
+	var step int
+	sender := &fakeSender{reply: func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		step++
+		switch step {
+		case 1:
+			return pluginapi.HTTPResponse{StatusCode: 405, Headers: http.Header{"Content-Type": {"application/json"}}, Body: []byte(`{"code":3012,"msg":"Unsupported client. Please use the official ZCode client."}`)}, nil
+		case 2:
+			return pluginapi.HTTPResponse{StatusCode: 200, Headers: http.Header{"Content-Type": {"application/json"}}, Body: []byte(`{"code":0,"msg":"","logid":"short-circuit"}`)}, nil
+		default:
+			return pluginapi.HTTPResponse{StatusCode: 200, Headers: http.Header{"Content-Type": {"application/json"}}, Body: []byte(`{"type":"message","content":[{"type":"text","text":"ok"}]}`)}, nil
+		}
+	}}
+	c := credential{Site: "bigmodel", Key: "fixture-key", Device: "fixture-device", UID: "not-blocked"}
+	req := pluginapi.ExecutorRequest{AuthID: "client-check", Model: "glm-5.4", StorageJSON: storage(c), Payload: []byte(`{"model":"glm-5.4","messages":[{"role":"user","content":"ping"}]}`)}
+	if _, err := execute(req, sender); err == nil || !strings.Contains(err.Error(), "check app_version") {
+		t.Fatalf("unsupported client did not fail with version guidance: %v", err)
+	}
+	if _, err := execute(req, sender); err == nil || !strings.Contains(err.Error(), "empty response envelope") {
+		t.Fatalf("empty gateway envelope was accepted as a valid message: %v", err)
+	}
+	if blocked, err := blockedAccount(c, "client-check"); err != nil || blocked {
+		t.Fatalf("protocol/envelope errors must not block the account: blocked=%v err=%v", blocked, err)
+	}
+	resp, err := execute(req, sender)
+	if err != nil || !bytes.Contains(resp.Payload, []byte(`"ok"`)) || resp.Metadata["upstream_model"] != "GLM-5.4" {
+		t.Fatalf("account could not execute after protocol/envelope errors: resp=%+v err=%v", resp, err)
 	}
 }
 
