@@ -18,29 +18,49 @@ import (
 //go:embed assets/prompt.json
 var promptJSON []byte
 var prompt struct {
-	CliPrefix         string   `json:"cliPrefix"`
-	StableSections    []string `json:"stableSections"`
-	BeforeEnvironment string   `json:"beforeEnvironment"`
-	AfterEnvironment  string   `json:"afterEnvironment"`
-	Environment       struct {
-		Heading        string `json:"heading"`
-		InvokedLine    string `json:"invokedLine"`
-		PlatformLabel  string `json:"platformLabel"`
-		OSVersionLabel string `json:"osVersionLabel"`
-		PoweredByLine  string `json:"poweredByLine"`
+	CliPrefix       string   `json:"cliPrefix"`
+	Identity        string   `json:"identity"`
+	DynamicSections []string `json:"dynamicSections"`
+	Environment     struct {
+		Heading         string `json:"heading"`
+		InvokedLine     string `json:"invokedLine"`
+		PlatformLabel   string `json:"platformLabel"`
+		OSVersionLabel  string `json:"osVersionLabel"`
+		UntrustedLine   string `json:"untrustedLine"`
+		PoweredByLine   string `json:"poweredByLine"`
+		CurrentDateLine string `json:"currentDateLine"`
 	} `json:"environment"`
-	Context struct {
-		Intro              string `json:"intro"`
-		Outro              string `json:"outro"`
-		CurrentDateHeading string `json:"currentDateHeading"`
-		CurrentDateLine    string `json:"currentDateLine"`
-	} `json:"context"`
 }
 
 func init() {
-	if err := json.Unmarshal(promptJSON, &prompt); err != nil || len(prompt.StableSections) != 2 {
+	if err := json.Unmarshal(promptJSON, &prompt); err != nil || prompt.CliPrefix == "" || prompt.Identity == "" || len(prompt.DynamicSections) != 4 {
 		panic("invalid embedded ZCode prompt")
 	}
+}
+
+var officialGLMModels = func() map[string]string {
+	names := []string{
+		"GLM-5.4", "GLM-5.3", "GLM-5.3-Flash", "GLM-5V-Turbo",
+		"GLM-5.2", "GLM-5.1", "GLM-5.1-Highspeed", "GLM-5", "GLM-5-Turbo",
+		"GLM-4.7", "GLM-4.7-FlashX", "GLM-4.7-Flash", "GLM-4.6",
+		"GLM-4.5-Air", "GLM-4.5", "GLM-4.6V", "GLM-4.6V-Flash", "GLM-4.6V-FlashX",
+		"GLM-4.1V-Thinking-FlashX", "GLM-4.1V-Thinking-Flash",
+		"GLM-4-FlashX-250414", "GLM-4-Flash-250414", "GLM-4V-Flash",
+	}
+	out := make(map[string]string, len(names))
+	for _, name := range names {
+		out[strings.ToLower(name)] = name
+	}
+	return out
+}()
+
+// canonicalModelName restores the vendor's mixed-case spelling for official GLM
+// models after CPA routes the request by its lowercased model ID.
+func canonicalModelName(model string) string {
+	if canonical, ok := officialGLMModels[strings.ToLower(strings.TrimSpace(model))]; ok {
+		return canonical
+	}
+	return strings.TrimSpace(model)
 }
 
 var uuidPattern = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
@@ -74,6 +94,9 @@ func userID(device, sid string) string {
 	b, _ := json.Marshal(map[string]string{"device_id": device, "account_uuid": "", "session_id": sid})
 	return string(b)
 }
+func plainText(s string) map[string]any {
+	return map[string]any{"type": "text", "text": s}
+}
 func cachedText(s string) map[string]any {
 	return map[string]any{"type": "text", "text": s, "cache_control": map[string]any{"type": "ephemeral"}}
 }
@@ -104,6 +127,10 @@ func giftHeaders(jwt, sid string) (http.Header, error) {
 	if err != nil {
 		return nil, err
 	}
+	queryID, err := randomUUID()
+	if err != nil {
+		return nil, err
+	}
 	category := runtime.GOOS
 	if category == "darwin" {
 		category = "macos"
@@ -112,8 +139,9 @@ func giftHeaders(jwt, sid string) (http.Header, error) {
 	} else {
 		category = "linux"
 	}
+	appVersion := getConfig().AppVersion
 	return http.Header{
-		"Content-Type": {"application/json"}, "Authorization": {"Bearer " + jwt}, "Anthropic-Version": {"2023-06-01"}, "Http-Referer": {"https://zcode.z.ai"}, "User-Agent": {"ZCode/" + getConfig().AppVersion + " ai-sdk/anthropic/3.0.81"}, "X-Zcode-App-Version": {getConfig().AppVersion}, "X-Title": {"Z Code@cli"}, "X-Release-Channel": {"production"}, "X-Client-Language": {clientLanguage()}, "X-Client-Timezone": {clientTimezone()}, "X-Zcode-Agent": {"glm"}, "X-Platform": {zcodePlatform()}, "X-Os-Category": {category}, "X-Os-Version": {osRelease()}, "X-Request-Id": {requestID}, "X-Zcode-Session-Type": {"main"}, "X-Zcode-Trace-Id": {traceID}, "X-Zcode-Query-Source": {"main_turn"}, "X-Session-Id": {sid},
+		"Content-Type": {"application/json"}, "Authorization": {"Bearer " + jwt}, "Anthropic-Version": {"2023-06-01"}, "Http-Referer": {"https://zcode.z.ai"}, "User-Agent": {"ZCode/" + appVersion + " ai-sdk/provider-utils/4.0.27 runtime/node.js/24"}, "X-Zcode-App-Version": {appVersion}, "X-Title": {"Z Code@cli"}, "X-Release-Channel": {"production"}, "X-Client-Language": {clientLanguage()}, "X-Client-Timezone": {clientTimezone()}, "X-Zcode-Agent": {"glm"}, "X-Platform": {zcodePlatform()}, "X-Os-Category": {category}, "X-Os-Version": {osRelease()}, "X-Query-Id": {queryID}, "X-Request-Id": {requestID}, "X-Zcode-Session-Type": {"main"}, "X-Zcode-Trace-Id": {traceID}, "X-Zcode-Query-Source": {"main_turn"}, "X-Session-Id": {sid},
 	}, nil
 }
 func asMap(v any) map[string]any {
@@ -237,9 +265,9 @@ func prepareBody(raw []byte, c credential, model, sid string, gift bool) ([]byte
 			}
 		}
 		e := prompt.Environment
-		provider := "zai-api"
+		provider := "account:zai-start-plan"
 		if c.Site == "bigmodel" {
-			provider = "bigmodel-api"
+			provider = "account:bigmodel-start-plan"
 		}
 		osname := runtime.GOOS
 		if osname == "windows" {
@@ -249,14 +277,23 @@ func prepareBody(raw []byte, c credential, model, sid string, gift bool) ([]byte
 		if arch == "amd64" {
 			arch = "x64"
 		}
+		environment := strings.Join([]string{
+			e.Heading,
+			e.InvokedLine,
+			" - " + e.PlatformLabel + ": " + osname,
+			" - " + e.OSVersionLabel + ": " + osname + " " + osRelease() + " " + arch,
+			" - " + e.UntrustedLine,
+		}, "\n")
 		powered := strings.ReplaceAll(strings.ReplaceAll(e.PoweredByLine, "{provider}", provider), "{model}", model)
-		environment := strings.Join([]string{e.Heading, e.InvokedLine, "- " + e.PlatformLabel + ": " + osname, "- " + e.OSVersionLabel + ": " + osname + " " + osRelease() + " " + arch, powered}, "\n")
-		dynamic := append([]string{prompt.BeforeEnvironment, environment, prompt.AfterEnvironment}, own...)
-		body["system"] = []any{cachedText(prompt.CliPrefix), cachedText(strings.Join(prompt.StableSections, "\n\n")), cachedText("\n\n" + strings.Join(dynamic, "\n\n"))}
+		dynamic := append(append([]string(nil), prompt.DynamicSections...), own...)
+		body["system"] = []any{plainText(prompt.CliPrefix), cachedText(prompt.Identity), cachedText("\n\n" + strings.Join(dynamic, "\n\n"))}
 		date := time.Now().Format("2006-01-02")
-		context := prompt.Context
-		reminder := strings.Join([]string{context.Intro, context.CurrentDateHeading + "\n" + strings.ReplaceAll(context.CurrentDateLine, "{date}", date), "", context.Outro}, "\n")
-		messages = append([]any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": "<system-reminder>" + reminder + "</system-reminder>"}}}}, messages...)
+		reminders := []any{
+			plainText("<system-reminder>\n" + environment + "\n</system-reminder>"),
+			plainText("<system-reminder>\n" + powered + "\n</system-reminder>"),
+			plainText("<system-reminder>\n" + strings.ReplaceAll(e.CurrentDateLine, "{date}", date) + "\n</system-reminder>\n"),
+		}
+		messages = append([]any{map[string]any{"role": "user", "content": reminders}}, messages...)
 		var last map[string]any
 		for _, v := range messages {
 			m, ok := v.(map[string]any)

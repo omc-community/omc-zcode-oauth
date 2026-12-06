@@ -1,10 +1,10 @@
 # Source note
 
 The ZCode prompt compatibility data in `go/assets/prompt.json` is extracted from
-the official ZCode repository at tag `v3.14.3` using
+the official ZCode `v4.1.2` distribution using
 `scripts/extract-vendor-prompt.mjs`.
 
-Source: https://github.com/zai-org/ZCode/tree/v3.14.3
+Source: https://github.com/zai-org/ZCode
 
 The plugin's Go implementation is independent.
 

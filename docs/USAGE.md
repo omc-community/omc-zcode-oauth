@@ -39,7 +39,7 @@ plugins:
       enabled: true
       mode: own
       max_concurrency: 3
-      app_version: 3.16.3
+      app_version: 4.1.2
       team_language: en
       # zai (default) or bigmodel. Login goes straight to that vendor's
       # authorize page; a site in the authenticated auth-url request overrides it.
@@ -247,9 +247,14 @@ is unavailable. Resets stay on the vendor website.
   gift bucket for requested model`) and the `3008`/`3009` concurrency retries stay
   model-scoped.
 - Aliyun WAF HTML is surfaced as a network/IP block, not an account failure.
-- `405` with `3012` or `unusual activity` is terminal for the account. The
-  plugin never retries it and writes `.zcode-risk-<hash>.blocked` in the auth
-  directory so later plugin calls cannot reach the upstream account.
+- A `200` gateway wrapper carrying `{"code":0}` without a Messages payload is
+  reported as an upstream empty-envelope error rather than an empty message or
+  silent stream closure.
+- `405` with `3012` and `Unsupported client` is reported as a client-protocol
+  mismatch (`check app_version`) without writing an account risk marker.
+- Other `405` responses with `3012` or `unusual activity` are terminal for the
+  account. The plugin never retries them and writes `.zcode-risk-<hash>.blocked`
+  in the auth directory so later plugin calls cannot reach the upstream account.
 
 Keep the auth directory writable and persistent. If the marker cannot be
 written, the current process still blocks future upstream calls and reports a
