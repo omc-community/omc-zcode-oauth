@@ -216,7 +216,16 @@ pass that check, and a gift request never falls back to paid traffic.
 
 ## Quota
 
-`GET /v0/management/quota/providers` lists `zcode`. Fetch a credential's quota:
+On the v8 management API, fetch quota through the installed plugin:
+
+```text
+POST /v8/management/plugins/omc-zcode-oauth/quota
+{"auth_index":"<auth index>"}
+```
+
+All management requests require the server's management authentication.
+For legacy clients, `GET /v0/management/quota/providers` lists `zcode`, and
+quota can also be fetched through:
 
 ```text
 POST /v0/management/quota/fetch
@@ -226,8 +235,41 @@ POST /v0/management/quota/fetch
 The response contains the subscription, 5-hour and weekly Coding Plan windows,
 MCP usage as an informational bucket, live and pending gift buckets, personal
 reset counts, remaining gift tokens, pending claims and server-time offset.
+When available, the summary also includes `subscription_period_end`, labeled
+`Paid through`, with `format: "date"`. Its numeric value encodes the UTC calendar
+date as Unix seconds; clients should format it as a date in UTC. It represents
+the current plan's `nextRenewTime`, not the OAuth token expiry or a quota reset.
+The vendor's `valid` range can refer to the next billing period. Missing or invalid
+dates are omitted, and subscription lookup failures do not fail quota reads.
 Quota reads retain the credential's known subscription if an optional endpoint
-is unavailable. Resets stay on the vendor website.
+is unavailable. Manual reset is supported for personal Coding Plan credentials.
+The management panel lets the user choose a 5-hour or weekly reset and shows
+available card counts. It calls the authenticated plugin route with an explicit type:
+
+```text
+POST /v0/management/zcode/reset
+{"auth_index":"<auth index>","reset_type":"FIVE_HOUR"}
+```
+
+`reset_type` is required and accepts `FIVE_HOUR` or `WEEK`. The plugin redeems one
+available, unexpired card of exactly that type. Displayed card counts use the same
+eligibility checks as redemption. No fallback to another type occurs.
+Cards with the earliest expiry are selected first. Each redemption carries a stable
+request ID and preserves the vendor grant type. The generic quota reset action
+retains automatic exhausted-window selection for existing API clients.
+Team and gift-only credentials require the vendor reset interface.
+
+## Project access tokens
+
+If copying a project's secret key is forbidden (HTTP 403), sign-in requests a
+short-lived project access token using the account session. The credential
+retains its project location and business session so model requests and quota
+reads can refresh the token before expiry. Concurrent refreshes share an
+in-memory cache per credential, so a stalled refresh does not block unrelated
+accounts. Existing credentials with permanent API keys remain supported.
+
+Coding Plan windows accept both `TOKENS_LIMIT` and `CREDIT_LIMIT` responses.
+Credit-based windows show exact remaining credits and the provider reset time.
 
 ## Error handling
 

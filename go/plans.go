@@ -201,17 +201,17 @@ func teamHeaders(c credential, org, project string) http.Header {
 	lang := getConfig().TeamLanguage
 	return http.Header{"Bigmodel-Organization": {org}, "Bigmodel-Project": {project}, "Set-Language": {lang}, "Accept-Language": {"en-US,en"}}
 }
-func apiKeyFor(sender httpSender, c credential, auth, org, project string, team bool) (string, error) {
+func apiKeyFor(sender httpSender, c *credential, auth, org, project string, team bool) (string, error) {
 	endpoint := c.root() + "/api/biz/v1/organization/" + url.PathEscape(org) + "/projects/" + url.PathEscape(project) + "/api_keys"
 	h := http.Header(nil)
 	name := "zcode-api-key"
 	if team {
-		h = teamHeaders(c, org, project)
+		h = teamHeaders(*c, org, project)
 		name = "zcode-team-api-key"
 	}
 	b, err := apiCall(sender, "GET", endpoint, auth, "", h, nil)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("list project keys: %w", err)
 	}
 	var keys []struct {
 		Name   string     `json:"name"`
@@ -228,7 +228,7 @@ func apiKeyFor(sender httpSender, c credential, auth, org, project string, team 
 		}
 	}
 	if id == "" {
-		body := map[string]any{"name": name}
+		body := map[string]any{"name": name, "usageScene": 1}
 		if team {
 			body["keyType"] = 2
 		}
@@ -246,7 +246,17 @@ func apiKeyFor(sender httpSender, c credential, auth, org, project string, team 
 	}
 	b, err = apiCall(sender, "GET", endpoint+"/copy/"+url.PathEscape(id), auth, "", h, nil)
 	if err != nil {
-		return "", err
+		var upstream *apiError
+		if errors.As(err, &upstream) && upstream.Status == 403 {
+			c.Business, c.KeyID, c.KeyOrg, c.KeyProject = auth, id, org, project
+			token, expires, tokenErr := issueProjectToken(sender, *c)
+			if tokenErr != nil {
+				return "", fmt.Errorf("copy project key: %v; issue project access token: %w", err, tokenErr)
+			}
+			c.KeyExpires = expires
+			return token, nil
+		}
+		return "", fmt.Errorf("copy project key: %w", err)
 	}
 	var copy struct {
 		Secret string `json:"secretKey"`
@@ -309,7 +319,7 @@ func signTeam(sender httpSender, c credential, biz string, info customer) (crede
 			status := strings.ToUpper(d.Status)
 			grant := strings.ToUpper(d.Grant)
 			if (d.Has == nil || *d.Has) && status == "EFFECTIVE" && grant == "VALID" {
-				key, err := apiKeyFor(sender, c, biz, org, proj, true)
+				key, err := apiKeyFor(sender, &c, biz, org, proj, true)
 				if err != nil {
 					return c, "", errors.New("the team's GLM Coding Plan: API key unavailable")
 				}
@@ -372,9 +382,13 @@ func chooseCredential(sender httpSender, site, mode, siteToken, jwt, device, uid
 			if mode != "team" {
 				org, project := findPersonal(info)
 				if org != "" {
-					key, e := apiKeyFor(sender, c, biz, org, project, false)
+					key, e := apiKeyFor(sender, &c, biz, org, project, false)
 					if e == nil {
-						subsRaw, e := apiCall(sender, "GET", c.root()+"/api/biz/subscription/list", key, "", nil, nil)
+						subscriptionAuth := key
+						if c.KeyID != "" {
+							subscriptionAuth = strings.TrimPrefix(c.Business, "Bearer ")
+						}
+						subsRaw, e := apiCall(sender, "GET", c.root()+"/api/biz/subscription/list", subscriptionAuth, "", nil, nil)
 						if e == nil {
 							var subs []subscription
 							if json.Unmarshal(subsRaw, &subs) != nil {

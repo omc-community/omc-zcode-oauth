@@ -36,7 +36,7 @@ func TestPublicResourceRegistrationIsStaticOnly(t *testing.T) {
 			t.Error("static resources must not add a menu")
 		}
 	}
-	if !reflect.DeepEqual(paths, []string{"/zai.png", "/bigmodel.png", "/omc.json"}) || len(registration.Routes) != 0 {
+	if !reflect.DeepEqual(paths, []string{"/zai.png", "/bigmodel.png", "/omc.json"}) || len(registration.Routes) != 1 || registration.Routes[0].Method != "POST" || registration.Routes[0].Path != "/zcode/reset" {
 		t.Fatalf("public resource registration is not static-only: paths=%v routes=%v", paths, registration.Routes)
 	}
 }

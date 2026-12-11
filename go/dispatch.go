@@ -8,7 +8,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
-var pluginVersion = "0.2.5"
+var pluginVersion = "0.2.6"
 
 type rpcAuthStart struct {
 	pluginapi.AuthLoginStartRequest
@@ -24,6 +24,10 @@ type rpcModel struct {
 }
 type rpcQuota struct {
 	pluginapi.QuotaFetchRequest
+	CallbackID string `json:"host_callback_id"`
+}
+type rpcReset struct {
+	pluginapi.QuotaResetRequest
 	CallbackID string `json:"host_callback_id"`
 }
 type rpcManagement struct {
@@ -115,7 +119,7 @@ func handleMethod(method string, raw []byte) (any, error) {
 	case "auth.refresh":
 		return nil, pluginabi.NewError("reauth_required", "ZCode sessions cannot be refreshed; sign in again", 400)
 	case "management.register":
-		return map[string]any{"resources": []map[string]any{
+		return map[string]any{"routes": []map[string]any{{"method": "POST", "path": "/zcode/reset"}}, "resources": []map[string]any{
 			{"path": "/zai.png", "menu": "", "description": "Z.AI sign-in logo."},
 			{"path": "/bigmodel.png", "menu": "", "description": "BigModel sign-in logo."},
 			{"path": "/omc.json", "menu": "", "description": "Public, optional OMC plugin declaration."},
@@ -124,6 +128,13 @@ func handleMethod(method string, raw []byte) (any, error) {
 		var r rpcManagement
 		if err := unmarshal(raw, &r); err != nil {
 			return nil, err
+		}
+		if r.Path == "/v0/management/zcode/reset" || r.Path == "/zcode/reset" {
+			return handleResetSelection(r.ManagementRequest, cpaSender{callbackID: r.CallbackID}, func(index string) ([]byte, error) {
+				var credential pluginapi.HostAuthGetResponse
+				err := hostRPC("host.auth.get", map[string]any{"auth_index": index, "host_callback_id": r.CallbackID}, &credential)
+				return credential.JSON, err
+			})
 		}
 		return handleManagementResource(r.ManagementRequest)
 	case "model.static":
@@ -145,7 +156,12 @@ func handleMethod(method string, raw []byte) (any, error) {
 		setAuthDir(r.Host.AuthDir)
 		return quotaFetch(r.QuotaFetchRequest, cpaSender{})
 	case "quota.reset":
-		return quotaReset(), nil
+		var r rpcReset
+		if err := unmarshal(raw, &r); err != nil {
+			return nil, err
+		}
+		setAuthDir(r.Host.AuthDir)
+		return quotaReset(r.QuotaResetRequest, cpaSender{callbackID: r.CallbackID})
 	case "executor.execute":
 		var r rpcExecution
 		if err := unmarshal(raw, &r); err != nil {

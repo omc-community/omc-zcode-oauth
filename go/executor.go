@@ -132,6 +132,9 @@ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPl
 	if err != nil {
 		return plan, pluginabi.NewError("invalid_auth", "invalid ZCode credential", 401)
 	}
+	if err := resolveProjectToken(sender, &c); err != nil {
+		return plan, err
+	}
 	blocked, err := blockedAccount(c, req.AuthID)
 	if err != nil {
 		return plan, pluginabi.NewError("risk_store_unavailable", "cannot check ZCode account risk state", 503)
@@ -162,10 +165,7 @@ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPl
 		return plan, pluginabi.NewError("invalid_request", "invalid Anthropic Messages request", 400)
 	}
 	target := c.base() + "/v1/messages"
-	headers := req.Headers.Clone()
-	if headers == nil {
-		headers = http.Header{}
-	}
+	headers := upstreamMessageHeaders(req.Headers)
 	profile := (*pluginapi.HTTPWireProfile)(nil)
 	if gift {
 		target = zcodeRoot + "/api/v1/zcode-plan/anthropic/v1/messages"
@@ -190,6 +190,32 @@ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPl
 		headers.Set("Content-Type", "application/json")
 	}
 	return requestPlan{HTTP: pluginapi.HTTPRequest{Method: "POST", URL: target, Headers: headers, Body: body, WireProfile: profile}, Gift: gift, Model: model, Renamed: renamed, Credential: c, AuthID: req.AuthID}, nil
+}
+
+// upstreamMessageHeaders separates the downstream transport from the upstream
+// Messages request. In particular, a Responses WebSocket handshake must never
+// turn an ordinary upstream HTTP POST into an upgrade request.
+func upstreamMessageHeaders(source http.Header) http.Header {
+	headers := source.Clone()
+	if headers == nil {
+		return http.Header{}
+	}
+	for _, value := range source.Values("Connection") {
+		for _, name := range strings.Split(value, ",") {
+			headers.Del(strings.TrimSpace(name))
+		}
+	}
+	for name := range headers {
+		switch strings.ToLower(name) {
+		case "connection", "upgrade", "keep-alive", "proxy-connection", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "content-length", "host":
+			headers.Del(name)
+		default:
+			if strings.HasPrefix(strings.ToLower(name), "sec-websocket-") {
+				headers.Del(name)
+			}
+		}
+	}
+	return headers
 }
 
 type disposition struct {

@@ -90,6 +90,8 @@ local callback listener, or manual callback URL submission is required.
 - Gift-only credentials route ordinary vendor model names through the gift service.
 - Streaming and non-streaming Anthropic Messages requests.
 - Normalized subscription, 5-hour, weekly, MCP and gift-bucket quota.
+- Explicit 5-hour or weekly reset-card selection for personal Coding Plans.
+- Current paid-through calendar date when reported by the vendor subscription API.
 - Per-credential concurrency control.
 - Bounded retry for ZCode concurrency errors and fail-closed handling for risk
   controls. A quota or concurrency refusal also states how long it still runs when

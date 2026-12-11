@@ -64,7 +64,7 @@ func TestOMCResourceRegistrationIsStaticOnly(t *testing.T) {
 	if err := json.Unmarshal(raw, &registration); err != nil {
 		t.Fatal(err)
 	}
-	if len(registration.Routes) != 0 || len(registration.Resources) != 3 {
+	if len(registration.Routes) != 1 || registration.Routes[0].Method != "POST" || registration.Routes[0].Path != "/zcode/reset" || len(registration.Resources) != 3 {
 		t.Fatal("expected two static logos and one optional declaration")
 	}
 	want := []string{"/zai.png", "/bigmodel.png", "/omc.json"}

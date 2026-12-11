@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -29,6 +30,13 @@ type apiError struct {
 }
 
 func (e *apiError) Error() string {
+	message := strings.Join(strings.Fields(e.Message), " ")
+	if len(message) > 256 {
+		message = message[:256]
+	}
+	if message != "" {
+		return fmt.Sprintf("upstream error HTTP %d code %s: %s", e.Status, e.Code, message)
+	}
 	return fmt.Sprintf("upstream error HTTP %d code %s", e.Status, e.Code)
 }
 func apiCall(sender httpSender, method, target, auth, device string, extra http.Header, body any) (json.RawMessage, error) {
@@ -55,9 +63,10 @@ func apiCall(sender httpSender, method, target, auth, device string, extra http.
 		return nil, err
 	}
 	var env struct {
-		Code json.RawMessage `json:"code"`
-		Msg  string          `json:"msg"`
-		Data json.RawMessage `json:"data"`
+		Success *bool           `json:"success"`
+		Code    json.RawMessage `json:"code"`
+		Msg     string          `json:"msg"`
+		Data    json.RawMessage `json:"data"`
 	}
 	if json.Unmarshal(resp.Body, &env) != nil {
 		return nil, &apiError{Status: resp.StatusCode, Message: "non-JSON upstream response"}
@@ -68,7 +77,7 @@ func apiCall(sender httpSender, method, target, auth, device string, extra http.
 			code = string(env.Code)
 		}
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 || (code != "" && code != "0" && code != "200") {
+	if (env.Success != nil && !*env.Success) || resp.StatusCode < 200 || resp.StatusCode >= 300 || (code != "" && code != "0" && code != "200") {
 		return nil, &apiError{Status: resp.StatusCode, Code: code, Message: env.Msg}
 	}
 	return env.Data, nil
