@@ -20,15 +20,20 @@ import (
 const zcodeRoot = "https://zcode.z.ai"
 
 type credential struct {
-	Site    string `json:"site"`
-	Base    string `json:"base"`
-	Key     string `json:"key"`
-	JWT     string `json:"jwt"`
-	Device  string `json:"device"`
-	Plan    string `json:"plan"`
-	Org     string `json:"org"`
-	Project string `json:"project"`
-	UID     string `json:"uid"`
+	Business   string `json:"business,omitempty"`
+	KeyID      string `json:"key_id,omitempty"`
+	KeyOrg     string `json:"key_org,omitempty"`
+	KeyProject string `json:"key_project,omitempty"`
+	KeyExpires int64  `json:"key_expires,omitempty"`
+	Site       string `json:"site"`
+	Base       string `json:"base"`
+	Key        string `json:"key"`
+	JWT        string `json:"jwt"`
+	Device     string `json:"device"`
+	Plan       string `json:"plan"`
+	Org        string `json:"org"`
+	Project    string `json:"project"`
+	UID        string `json:"uid"`
 }
 
 func (c credential) root() string {

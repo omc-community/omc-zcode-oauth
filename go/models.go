@@ -135,7 +135,7 @@ func catalogModels(doc *catalog, c credential) []pluginapi.ModelInfo {
 	if c.Site == "bigmodel" {
 		plan = "account:bigmodel-individual-coding-plan"
 	}
-	if c.Key == "" {
+	if c.Key == "" && c.KeyID == "" {
 		plan = "account:zai-start-plan"
 	}
 	ids := []string{}
@@ -229,7 +229,7 @@ func modelsForAuth(req pluginapi.AuthModelRequest, sender httpSender) (pluginapi
 		return pluginapi.ModelResponse{}, err
 	}
 	models := catalogModels(fetchCatalog(sender), c)
-	if c.Key != "" {
+	if c.Key != "" || c.KeyID != "" {
 		return pluginapi.ModelResponse{Provider: "zcode", Models: models}, nil
 	}
 	balance, err := fetchBalance(sender, c)

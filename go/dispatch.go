@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
@@ -9,6 +10,10 @@ import (
 )
 
 var pluginVersion = "0.2.5"
+
+var makeSender = func(callbackID string) httpSender {
+	return cpaSender{callbackID: callbackID}
+}
 
 type rpcAuthStart struct {
 	pluginapi.AuthLoginStartRequest
@@ -151,13 +156,13 @@ func handleMethod(method string, raw []byte) (any, error) {
 		if err := unmarshal(raw, &r); err != nil {
 			return nil, err
 		}
-		return execute(r.ExecutorRequest, cpaSender{callbackID: r.CallbackID})
+		return execute(r.ExecutorRequest, makeSender(r.CallbackID))
 	case "executor.execute_stream":
 		var r rpcExecution
 		if err := unmarshal(raw, &r); err != nil {
 			return nil, err
 		}
-		return executeStream(r.ExecutorRequest, r.CallbackID, r.StreamID, cpaSender{callbackID: r.CallbackID})
+		return executeStream(r.ExecutorRequest, r.CallbackID, r.StreamID, makeSender(r.CallbackID))
 	case "executor.count_tokens":
 		return nil, pluginabi.NewError("not_supported", "ZCode does not provide a verified token-count endpoint", http.StatusNotImplemented)
 	case "executor.http_request":
@@ -165,4 +170,23 @@ func handleMethod(method string, raw []byte) (any, error) {
 	default:
 		return nil, pluginabi.NewError("unknown_method", "unknown plugin method", http.StatusNotImplemented)
 	}
+}
+
+// callPluginEnvelope executes one plugin RPC and maps errors across the C ABI
+// boundary: only *pluginabi.Error preserves its code, message and HTTP status,
+// while any unmapped Go error falls back to a generic 500 plugin_error.
+func callPluginEnvelope(method string, input []byte) pluginabi.Envelope {
+	result, err := handleMethod(method, input)
+	if err != nil {
+		var p *pluginabi.Error
+		if !errors.As(err, &p) {
+			p = pluginabi.NewError("plugin_error", "plugin operation failed", http.StatusInternalServerError)
+		}
+		return pluginabi.Envelope{OK: false, Error: p}
+	}
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return pluginabi.Envelope{OK: false, Error: pluginabi.NewError("serialization_error", "could not encode result", http.StatusInternalServerError)}
+	}
+	return pluginabi.Envelope{OK: true, Result: raw}
 }

@@ -26,7 +26,6 @@ import "C"
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"unsafe"
 
@@ -69,21 +68,11 @@ func cliproxyPluginCall(method *C.char, request *C.uint8_t, requestLen C.size_t,
 	if request != nil && requestLen > 0 {
 		input = C.GoBytes(unsafe.Pointer(request), C.int(requestLen))
 	}
-	result, err := handleMethod(C.GoString(method), input)
-	if err != nil {
-		var p *pluginabi.Error
-		if !errors.As(err, &p) {
-			p = pluginabi.NewError("plugin_error", "plugin operation failed", 500)
-		}
-		writeResponse(response, marshalEnvelope(pluginabi.Envelope{OK: false, Error: p}))
+	env := callPluginEnvelope(C.GoString(method), input)
+	writeResponse(response, marshalEnvelope(env))
+	if !env.OK {
 		return 1
 	}
-	raw, err := json.Marshal(result)
-	if err != nil {
-		writeResponse(response, errorEnvelope("serialization_error", "could not encode result", 500))
-		return 1
-	}
-	writeResponse(response, marshalEnvelope(pluginabi.Envelope{OK: true, Result: raw}))
 	return 0
 }
 

@@ -143,7 +143,7 @@ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPl
 	if model == "" {
 		return plan, pluginabi.NewError("invalid_request", "model is required", 400)
 	}
-	gift := c.Key == ""
+	gift := c.Key == "" && c.KeyID == ""
 	if gift {
 		model = canonicalModelName(model)
 		if c.JWT == "" {
@@ -155,6 +155,10 @@ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPl
 		}
 		if !giftHasModel(b, model) {
 			return plan, pluginabi.NewError("quota_exhausted", "no usable ZCode gift bucket for requested model", 429)
+		}
+	} else if c.KeyID != "" {
+		if err := resolveProjectToken(sender, &c); err != nil {
+			return plan, classifyProjectTokenError(err)
 		}
 	}
 	sid := sessionID(req.Headers.Get("x-session-id"), c.Device)
@@ -421,6 +425,9 @@ func execute(req pluginapi.ExecutorRequest, sender httpSender) (pluginapi.Execut
 		if e != nil {
 			return pluginapi.ExecutorResponse{}, pluginabi.NewError("transport_error", "ZCode upstream transport failed", 503)
 		}
+		if resp.StatusCode == http.StatusUnauthorized && plan.Credential.KeyID != "" {
+			invalidateProjectTokenCache(plan.Credential)
+		}
 		d := classify(resp.StatusCode, resp.Headers, resp.Body)
 		recordRisk(plan, &d)
 		if d.Retry && attempt < len(waits) {
@@ -585,6 +592,9 @@ func openUpstreamStream(plan requestPlan, callbackID string) (string, error) {
 		raw, readErr := readWholeStream(response.StreamID)
 		if readErr != nil {
 			return "", pluginabi.NewError("transport_error", "ZCode upstream stream failed", 503)
+		}
+		if response.StatusCode == http.StatusUnauthorized && plan.Credential.KeyID != "" {
+			invalidateProjectTokenCache(plan.Credential)
 		}
 		d := classify(response.StatusCode, response.Headers, raw)
 		recordRisk(plan, &d)
@@ -955,6 +965,9 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 			}
 		}
 		if isNonStream {
+			if response.StatusCode == http.StatusUnauthorized && plan.Credential.KeyID != "" {
+				invalidateProjectTokenCache(plan.Credential)
+			}
 			d := classify(response.StatusCode, response.Headers, raw)
 			recordRisk(plan, &d)
 			if d.Retry && attempt < len(waits) {
