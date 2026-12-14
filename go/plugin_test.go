@@ -637,11 +637,13 @@ func TestErrorClassification(t *testing.T) {
 		{"quota", 200, `{"error":{"code":1005}}`, "quota_exhausted", 429, false, false, true},
 		{"generic 429", 429, `{}`, "quota_exhausted", 429, false, false, true},
 		{"risk", 405, `{"code":3012}`, "force_cooldown", 403, false, true, false},
-		{"unsupported client", 405, `{"code":3012,"msg":"Unsupported client. Please use the official ZCode client."}`, pluginabi.ErrorCodeRequestScoped, 502, false, false, false},
-		{"client is not supported", 405, `{"code":3012,"msg":"This client is not supported. Please upgrade."}`, pluginabi.ErrorCodeRequestScoped, 502, false, false, false},
-		{"client not supported", 405, `{"code":3012,"msg":"Client not supported"}`, pluginabi.ErrorCodeRequestScoped, 502, false, false, false},
+		{"unsupported client", 405, `{"code":3012,"msg":"Unsupported client. Please use the official ZCode client."}`, pluginabi.ErrorCodeRequestScoped, 400, false, false, false},
+		{"client is not supported", 405, `{"code":3012,"msg":"This client is not supported. Please upgrade."}`, pluginabi.ErrorCodeRequestScoped, 400, false, false, false},
+		{"client not supported", 405, `{"code":3012,"msg":"Client not supported"}`, pluginabi.ErrorCodeRequestScoped, 400, false, false, false},
 		{"empty envelope", 200, `{"code":0,"msg":"","logid":"20261206094640"}`, "empty_response", 502, false, false, false},
 		{"empty envelope null fields", 200, `{"code":0,"type":null,"content":null}`, "empty_response", 502, false, false, false},
+		{"empty envelope empty type string", 200, `{"code":0,"type":"","content":null}`, "empty_response", 502, false, false, false},
+		{"empty envelope non-array content", 200, `{"code":0,"content":123}`, "empty_response", 502, false, false, false},
 		{"blank 200 body", 200, "   \n\t ", "empty_response", 502, false, false, false},
 		{"valid message with code 0", 200, `{"code":0,"type":"message","content":[]}`, "", 0, false, false, false},
 		{"valid anthropic message", 200, `{"type":"message","content":[{"type":"text","text":"ok"}]}`, "", 0, false, false, false},
@@ -819,8 +821,8 @@ func TestUnsupportedClientAndEmptyEnvelopeDoNotBlockAccount(t *testing.T) {
 	for _, label := range []string{"Unsupported client", "This client is not supported"} {
 		_, err := execute(req, sender)
 		var perr *pluginabi.Error
-		if !errors.As(err, &perr) || perr.Code != pluginabi.ErrorCodeRequestScoped || !perr.IsRequestScoped() || perr.HTTPStatus != 502 || !strings.Contains(perr.Message, "check app_version") {
-			t.Fatalf("%s did not return request_scoped 502 with version guidance: %#v", label, err)
+		if !errors.As(err, &perr) || perr.Code != pluginabi.ErrorCodeRequestScoped || !perr.IsRequestScoped() || perr.HTTPStatus != 400 || !strings.Contains(perr.Message, "check app_version") {
+			t.Fatalf("%s did not return request_scoped 400 with version guidance: %#v", label, err)
 		}
 	}
 	for _, label := range []string{"empty envelope", "null-field envelope", "blank 200 body"} {
@@ -843,7 +845,7 @@ func TestUnsupportedClientAndEmptyEnvelopeDoNotBlockAccount(t *testing.T) {
 		}
 	}
 	resp, err := execute(req, sender)
-	if err != nil || !bytes.Contains(resp.Payload, []byte(`"ok"`)) || resp.Metadata["upstream_model"] != "GLM-5.4" {
+	if err != nil || !bytes.Contains(resp.Payload, []byte(`"ok"`)) || resp.Metadata["upstream_model"] != "glm-5.4" {
 		t.Fatalf("account could not execute after protocol/envelope errors: resp=%+v err=%v", resp, err)
 	}
 }
@@ -894,7 +896,7 @@ func TestExecuteStreamRejectsEmptyGatewayEnvelope(t *testing.T) {
 			}()
 
 			queue := append([]hostReadResponse(nil), tc.chunks...)
-			var closedSource bool
+			var closedSourceCount int
 			var emittedCount int
 			doHostStream = func(plan requestPlan, callbackID string) (hostStreamResponse, error) {
 				headers := http.Header{}
@@ -913,7 +915,7 @@ func TestExecuteStreamRejectsEmptyGatewayEnvelope(t *testing.T) {
 			}
 			closeSourceStream = func(id string) {
 				if id == "up-1" {
-					closedSource = true
+					closedSourceCount++
 				}
 			}
 			emitStreamChunk = func(_ string, payload []byte) error {
@@ -946,8 +948,17 @@ func TestExecuteStreamRejectsEmptyGatewayEnvelope(t *testing.T) {
 			if emittedCount != 0 {
 				t.Fatalf("emitted %d chunks for empty gateway envelope", emittedCount)
 			}
-			if !closedSource {
-				t.Fatal("upstream stream was not closed")
+			if closedSourceCount != 1 {
+				t.Fatalf("closeSourceStream count = %d, want 1", closedSourceCount)
+			}
+			gateMu.Lock()
+			active := 0
+			if g := gates[req.AuthID]; g != nil {
+				active = g.active
+			}
+			gateMu.Unlock()
+			if active != 0 {
+				t.Fatalf("credential concurrency slot leaked: active=%d", active)
 			}
 			if blocked, berr := blockedAccount(c, req.AuthID); berr != nil || blocked {
 				t.Fatalf("empty gateway envelope must not block account: blocked=%v err=%v", blocked, berr)
@@ -1053,12 +1064,12 @@ func TestStreamReplayPreservesClassifiedErrors(t *testing.T) {
 			wantBlocked: true,
 		},
 		{
-			name:        "replay 405+3012 unsupported client surfaces request_scoped 502 without blocking",
+			name:        "replay 405+3012 unsupported client surfaces request_scoped 400 without blocking",
 			replayCT:    "application/json",
 			replayCode:  405,
 			replayBody:  `{"code":3012,"msg":"This client is not supported."}`,
 			wantCode:    pluginabi.ErrorCodeRequestScoped,
-			wantStatus:  502,
+			wantStatus:  400,
 			wantBlocked: false,
 		},
 		{
@@ -1150,6 +1161,200 @@ func TestStreamReplayPreservesClassifiedErrors(t *testing.T) {
 	}
 }
 
+func TestExecuteStreamReplaysInitialReadTransportError(t *testing.T) {
+	setAuthDir(t.TempDir())
+	oldWait := waitFunc
+	oldDo, oldRead, oldCloseSrc, oldEmit, oldCloseTgt, oldOpen := doHostStream, readStreamChunk, closeSourceStream, emitStreamChunk, closeTargetStream, openSourceStream
+	defer func() {
+		waitFunc = oldWait
+		doHostStream, readStreamChunk, closeSourceStream, emitStreamChunk, closeTargetStream, openSourceStream = oldDo, oldRead, oldCloseSrc, oldEmit, oldCloseTgt, oldOpen
+	}()
+	waitFunc = func(time.Duration) {}
+	openSourceStream = openUpstreamStream
+
+	var mu sync.Mutex
+	var openCalls int
+	closedSources := map[string]int{}
+	var emitted [][]byte
+	doneCh := make(chan error, 1)
+
+	doHostStream = func(plan requestPlan, callbackID string) (hostStreamResponse, error) {
+		mu.Lock()
+		openCalls++
+		id := fmt.Sprintf("sse-%d", openCalls)
+		mu.Unlock()
+		return hostStreamResponse{
+			StatusCode: 200,
+			Headers:    http.Header{"Content-Type": {"text/event-stream"}},
+			StreamID:   id,
+		}, nil
+	}
+	replayChunks := []hostReadResponse{
+		{Payload: []byte("event: message_start\ndata: {\"type\":\"message_start\"}\n\n")},
+		{Payload: []byte("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"), Done: true},
+	}
+	readStreamChunk = func(id string) (hostReadResponse, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if id == "sse-1" {
+			return hostReadResponse{}, errors.New("upstream stream reset before first chunk")
+		}
+		if id != "sse-2" || len(replayChunks) == 0 {
+			t.Fatalf("unexpected read on stream %q", id)
+		}
+		next := replayChunks[0]
+		replayChunks = replayChunks[1:]
+		return next, nil
+	}
+	closeSourceStream = func(id string) {
+		mu.Lock()
+		closedSources[id]++
+		mu.Unlock()
+	}
+	emitStreamChunk = func(_ string, payload []byte) error {
+		mu.Lock()
+		emitted = append(emitted, append([]byte(nil), payload...))
+		mu.Unlock()
+		return nil
+	}
+	closeTargetStream = func(_ string, err error) {
+		doneCh <- err
+	}
+
+	authID := "stream-first-read-replay-auth"
+	c := credential{Site: "bigmodel", Key: "fixture-key", Device: "fixture-device", UID: "stream-replay-uid"}
+	req := pluginapi.ExecutorRequest{
+		AuthID:      authID,
+		Model:       "glm-5.4",
+		StorageJSON: storage(c),
+		Payload:     []byte(`{"model":"glm-5.4","stream":true,"messages":[{"role":"user","content":"hi"}]}`),
+	}
+	res, err := executeStream(req, "cb-replay", "target-replay", &fakeSender{reply: func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		t.Fatal("paid stream should not call balance sender")
+		return pluginapi.HTTPResponse{}, nil
+	}})
+	if err != nil || res == nil {
+		t.Fatalf("executeStream should hand off first-read error for bounded replay, got res=%#v err=%v", res, err)
+	}
+	select {
+	case closeErr := <-doneCh:
+		if closeErr != nil {
+			t.Fatalf("replayed stream closed with error: %v", closeErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for replayed SSE stream")
+	}
+	// Wait briefly for defer release() to run after closeTargetStream returns.
+	deadline := time.Now().Add(time.Second)
+	for {
+		gateMu.Lock()
+		active := 0
+		if g := gates[authID]; g != nil {
+			active = g.active
+		}
+		gateMu.Unlock()
+		if active == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("credential concurrency slot leaked: active=%d", active)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if openCalls != 2 {
+		t.Fatalf("openCalls = %d, want 2", openCalls)
+	}
+	if closedSources["sse-1"] != 1 || closedSources["sse-2"] != 1 || len(closedSources) != 2 {
+		t.Fatalf("closedSources = %v, want sse-1:1 and sse-2:1", closedSources)
+	}
+	if len(emitted) != 2 || !bytes.Contains(emitted[0], []byte("message_start")) || !bytes.Contains(emitted[1], []byte("message_stop")) {
+		t.Fatalf("emitted = %q", emitted)
+	}
+}
+
+func TestStreamDistinguishesMidStreamSourceInterruptAndEmitFailure(t *testing.T) {
+	t.Run("mid-stream upstream interruption reports interrupted without replaying", func(t *testing.T) {
+		oldRead, oldCloseSrc, oldEmit, oldCloseTgt, oldOpen := readStreamChunk, closeSourceStream, emitStreamChunk, closeTargetStream, openSourceStream
+		defer func() {
+			readStreamChunk, closeSourceStream, emitStreamChunk, closeTargetStream, openSourceStream = oldRead, oldCloseSrc, oldEmit, oldCloseTgt, oldOpen
+		}()
+		reads := 0
+		closedCount := 0
+		releaseCount := 0
+		var closeErr error
+		readStreamChunk = func(id string) (hostReadResponse, error) {
+			reads++
+			if reads == 1 {
+				return hostReadResponse{Payload: []byte("data: partial\n\n")}, nil
+			}
+			return hostReadResponse{}, errors.New("upstream EOF")
+		}
+		closeSourceStream = func(id string) {
+			if id == "src-1" {
+				closedCount++
+			}
+		}
+		emitStreamChunk = func(string, []byte) error { return nil }
+		closeTargetStream = func(_ string, err error) { closeErr = err }
+		openSourceStream = func(requestPlan, string) (string, error) {
+			t.Fatal("must not replay after partial payload was emitted")
+			return "", nil
+		}
+		forwardStream("src-1", "target", requestPlan{}, "cb", false, func() { releaseCount++ })
+		if closeErr == nil || closeErr.Error() != "upstream stream interrupted" {
+			t.Fatalf("closeErr = %v, want 'upstream stream interrupted'", closeErr)
+		}
+		if closedCount != 1 {
+			t.Fatalf("closeSourceStream count = %d, want 1", closedCount)
+		}
+		if releaseCount != 1 {
+			t.Fatalf("release count = %d, want 1", releaseCount)
+		}
+	})
+
+	t.Run("target emit failure closes immediately without replaying or fake upstream error", func(t *testing.T) {
+		oldRead, oldCloseSrc, oldEmit, oldCloseTgt, oldOpen := readStreamChunk, closeSourceStream, emitStreamChunk, closeTargetStream, openSourceStream
+		defer func() {
+			readStreamChunk, closeSourceStream, emitStreamChunk, closeTargetStream, openSourceStream = oldRead, oldCloseSrc, oldEmit, oldCloseTgt, oldOpen
+		}()
+		closedCount := 0
+		releaseCount := 0
+		closeCalled := 0
+		var closeErr error
+		readStreamChunk = func(string) (hostReadResponse, error) {
+			return hostReadResponse{Payload: []byte("data: hello\n\n")}, nil
+		}
+		closeSourceStream = func(id string) {
+			if id == "src-emit" {
+				closedCount++
+			}
+		}
+		emitStreamChunk = func(string, []byte) error {
+			return errors.New("client disconnected")
+		}
+		closeTargetStream = func(_ string, err error) {
+			closeCalled++
+			closeErr = err
+		}
+		openSourceStream = func(requestPlan, string) (string, error) {
+			t.Fatal("must not replay when target emit fails")
+			return "", nil
+		}
+		forwardStream("src-emit", "target", requestPlan{}, "cb", false, func() { releaseCount++ })
+		if closeCalled != 1 || closeErr != nil {
+			t.Fatalf("closeCalled=%d closeErr=%v, want 1 and nil", closeCalled, closeErr)
+		}
+		if closedCount != 1 {
+			t.Fatalf("closeSourceStream count = %d, want 1", closedCount)
+		}
+		if releaseCount != 1 {
+			t.Fatalf("release count = %d, want 1", releaseCount)
+		}
+	})
+}
+
 func TestPaidRouteModelNormalizationAndPassthrough(t *testing.T) {
 	setAuthDir(t.TempDir())
 	sender := &fakeSender{reply: func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
@@ -1163,9 +1368,9 @@ func TestPaidRouteModelNormalizationAndPassthrough(t *testing.T) {
 		wantModel string
 		wantURL   string
 	}{
-		{"bigmodel lowercase official model canonicalized", "bigmodel", "glm-5.3-flash", "GLM-5.3-Flash", "https://open.bigmodel.cn/api/anthropic/v1/messages?beta=true"},
-		{"zai whitespace official model canonicalized", "zai", " glm-5.4 ", "GLM-5.4", "https://api.z.ai/api/anthropic/v1/messages?beta=true"},
-		{"zai turbo official model canonicalized", "zai", "glm-5-turbo", "GLM-5-Turbo", "https://api.z.ai/api/anthropic/v1/messages?beta=true"},
+		{"bigmodel lowercase official model passed through verbatim", "bigmodel", "glm-5.3-flash", "glm-5.3-flash", "https://open.bigmodel.cn/api/anthropic/v1/messages?beta=true"},
+		{"zai whitespace trimmed and case preserved", "zai", " glm-5.4 ", "glm-5.4", "https://api.z.ai/api/anthropic/v1/messages?beta=true"},
+		{"zai mixed-case model preserved verbatim", "zai", "GLM-5-Turbo", "GLM-5-Turbo", "https://api.z.ai/api/anthropic/v1/messages?beta=true"},
 		{"paid custom/future model passed through verbatim", "bigmodel", " glm-6-preview ", "glm-6-preview", "https://open.bigmodel.cn/api/anthropic/v1/messages?beta=true"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

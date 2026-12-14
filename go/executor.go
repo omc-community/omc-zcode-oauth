@@ -139,12 +139,13 @@ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPl
 	if blocked {
 		return plan, pluginabi.NewError("force_cooldown", "ZCode account blocked by risk control (3012); contact ZCode support", 403)
 	}
-	model := canonicalModelName(req.Model)
+	model := strings.TrimSpace(req.Model)
 	if model == "" {
 		return plan, pluginabi.NewError("invalid_request", "model is required", 400)
 	}
 	gift := c.Key == ""
 	if gift {
+		model = canonicalModelName(model)
 		if c.JWT == "" {
 			return plan, pluginabi.NewError("invalid_auth", "ZCode gift sign-in required", 401)
 		}
@@ -244,13 +245,26 @@ func errorCode(raw []byte) string {
 	return ""
 }
 
-func hasNonNullJSON(d map[string]json.RawMessage, key string) bool {
+func hasNonEmptyJSONString(d map[string]json.RawMessage, key string) bool {
+	v, ok := d[key]
+	if !ok {
+		return false
+	}
+	var s string
+	return json.Unmarshal(v, &s) == nil && strings.TrimSpace(s) != ""
+}
+
+func hasJSONArray(d map[string]json.RawMessage, key string) bool {
 	v, ok := d[key]
 	if !ok {
 		return false
 	}
 	trimmed := bytes.TrimSpace(v)
-	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return false
+	}
+	var arr []json.RawMessage
+	return json.Unmarshal(trimmed, &arr) == nil
 }
 
 func isUnsupportedClient(lower string) bool {
@@ -262,6 +276,8 @@ func isUnsupportedClient(lower string) bool {
 // emptyGatewayEnvelope reports a 2xx vendor wrapper (such as {"code":0,"msg":""})
 // that carries no Anthropic message payload. Legacy client versions hit this
 // silent short-circuit on ZCode's edge gateway instead of an HTTP error.
+// A valid Anthropic Messages object has a non-empty string "type" (e.g. "message")
+// or an array "content" (including a valid empty array []).
 func emptyGatewayEnvelope(raw []byte, code string) bool {
 	if code != "0" {
 		return false
@@ -270,24 +286,24 @@ func emptyGatewayEnvelope(raw []byte, code string) bool {
 	if json.Unmarshal(raw, &d) != nil || d == nil {
 		return false
 	}
-	return !hasNonNullJSON(d, "type") && !hasNonNullJSON(d, "content")
+	return !hasNonEmptyJSONString(d, "type") && !hasJSONArray(d, "content")
 }
 
 func classify(status int, headers http.Header, body []byte) disposition {
 	lower := strings.ToLower(string(body))
 	code := errorCode(body)
 	if strings.Contains(lower, "errors.aliyun.com") {
-		return disposition{Code: "request_scoped", Status: 400, Message: fmt.Sprintf("Aliyun WAF blocked the network/IP (upstream HTTP %d)", status)}
+		return disposition{Code: pluginabi.ErrorCodeRequestScoped, Status: 400, Message: fmt.Sprintf("Aliyun WAF blocked the network/IP (upstream HTTP %d)", status)}
 	}
 	if status == 405 && code == "3012" && isUnsupportedClient(lower) {
-		// ErrorCodeRequestScoped tells CPA's conductor to skip credential cooldown
-		// and stop blind credential rotation (every ZCode credential shares the
-		// same app_version/prompt signature), while HTTP 502 avoids misleading
-		// callers into treating a plugin/upstream protocol mismatch as a 400
-		// client request syntax error.
+		// Pair ErrorCodeRequestScoped with HTTP 400 (matching the Aliyun WAF branch
+		// above): CPA v8.0.62+ honors ErrorCodeRequestScoped directly, while older
+		// CPA hosts (v8.0.49–v8.0.61) rely on HTTP 400 via clienterror.IsRequestFault
+		// to skip credential cooldown and stop blind credential rotation across every
+		// ZCode credential sharing the same app_version/prompt signature.
 		return disposition{
 			Code:    pluginabi.ErrorCodeRequestScoped,
-			Status:  502,
+			Status:  400,
 			Message: "ZCode rejected the client version or prompt signature (3012); check app_version",
 		}
 	}
@@ -613,12 +629,21 @@ func restoreDataFrame(frame []byte) []byte {
 	return append(append(restored, '\n'), '\n')
 }
 
-// pumpStream copies one upstream stream into the target and reports whether the
-// upstream ended cleanly. emitted tracks payloads the client already received so
-// a caller never replays a stream that produced output. Before the first SSE
-// chunk is emitted, a leading JSON object (e.g. a mislabeled 200 empty gateway
-// envelope) is classified and returned as a terminal stream error.
-func pumpStream(source, target string, plan requestPlan, dataOnly bool, emitted *bool, initial []byte, initialDone bool) (bool, error) {
+type pumpOutcome int
+
+const (
+	pumpEOF pumpOutcome = iota
+	pumpSourceError
+	pumpEmitError
+	pumpClassifiedError
+)
+
+// pumpStream copies one upstream stream into the target and reports why it
+// stopped. emitted tracks payloads the client already received so a caller
+// never replays a stream that produced output. Before the first SSE chunk is
+// emitted, a leading JSON object (e.g. a mislabeled 200 empty gateway envelope)
+// is classified and returned as pumpClassifiedError.
+func pumpStream(source, target string, plan requestPlan, dataOnly bool, emitted *bool, initial []byte, initialDone bool) (pumpOutcome, error) {
 	var held []byte
 	var pending []byte
 	checkedPrefix := *emitted
@@ -633,9 +658,9 @@ func pumpStream(source, target string, plan requestPlan, dataOnly bool, emitted 
 		*emitted = true
 		return true
 	}
-	processPayload := func(payload []byte) bool {
+	processPayload := func(payload []byte) (pumpOutcome, bool) {
 		if len(payload) == 0 {
-			return true
+			return pumpEOF, true
 		}
 		if dataOnly {
 			for _, frame := range framer.next(payload) {
@@ -643,15 +668,15 @@ func pumpStream(source, target string, plan requestPlan, dataOnly bool, emitted 
 					frame = restoreDataFrame(frame)
 				}
 				if !emit(frame) {
-					return false
+					return pumpEmitError, false
 				}
 			}
-			return true
+			return pumpEOF, true
 		}
 		if plan.Renamed {
 			held = append(held, payload...)
 			if len(held) > 4<<20 {
-				return false
+				return pumpSourceError, false
 			}
 			var ready []byte
 			for {
@@ -665,7 +690,10 @@ func pumpStream(source, target string, plan requestPlan, dataOnly bool, emitted 
 			}
 			payload = ready
 		}
-		return emit(payload)
+		if !emit(payload) {
+			return pumpEmitError, false
+		}
+		return pumpEOF, true
 	}
 	flushRemaining := func() bool {
 		if dataOnly {
@@ -692,12 +720,12 @@ func pumpStream(source, target string, plan requestPlan, dataOnly bool, emitted 
 			useInitial = false
 		} else {
 			if source == "" {
-				return true, nil
+				return pumpEOF, nil
 			}
 			var err error
 			r, err = readStreamChunk(source)
 			if err != nil {
-				return false, nil
+				return pumpSourceError, err
 			}
 		}
 		payload := r.Payload
@@ -705,13 +733,13 @@ func pumpStream(source, target string, plan requestPlan, dataOnly bool, emitted 
 			if len(payload) > 0 {
 				pending = append(pending, payload...)
 				if len(pending) > 4<<20 {
-					return false, nil
+					return pumpSourceError, errors.New("upstream stream chunk too large")
 				}
 			}
 			trimmed := bytes.TrimSpace(pending)
 			if len(trimmed) == 0 {
 				if r.Done {
-					return true, nil
+					return pumpEOF, nil
 				}
 				continue
 			}
@@ -721,31 +749,34 @@ func pumpStream(source, target string, plan requestPlan, dataOnly bool, emitted 
 					var err error
 					raw, err = readStreamRemainder(source, raw)
 					if err != nil {
-						return false, nil
+						return pumpSourceError, err
 					}
 				}
 				d := classify(http.StatusOK, nil, raw)
 				recordRisk(plan, &d)
 				if d.Code != "" {
-					return false, decisionError(d)
+					return pumpClassifiedError, decisionError(d)
 				}
-				if !processPayload(raw) || !flushRemaining() {
-					return false, nil
+				if outcome, ok := processPayload(raw); !ok {
+					return outcome, nil
 				}
-				return true, nil
+				if !flushRemaining() {
+					return pumpEmitError, nil
+				}
+				return pumpEOF, nil
 			}
 			checkedPrefix = true
 			payload = pending
 			pending = nil
 		}
-		if !processPayload(payload) {
-			return false, nil
+		if outcome, ok := processPayload(payload); !ok {
+			return outcome, nil
 		}
 		if r.Done {
 			if !flushRemaining() {
-				return false, nil
+				return pumpEmitError, nil
 			}
-			return true, nil
+			return pumpEOF, nil
 		}
 	}
 }
@@ -755,25 +786,43 @@ func pumpStream(source, target string, plan requestPlan, dataOnly bool, emitted 
 // breaks before that point is replayed with the identical request bytes; once
 // payload reached the client a failure is terminal.
 func forwardStream(source, target string, plan requestPlan, callbackID string, dataOnly bool, release func()) {
-	forwardStreamWithInitial(source, target, plan, callbackID, dataOnly, release, nil, false)
+	forwardStreamWithInitial(source, target, plan, callbackID, dataOnly, release, nil, false, false)
 }
 
-func forwardStreamWithInitial(source, target string, plan requestPlan, callbackID string, dataOnly bool, release func(), initial []byte, initialDone bool) {
+func forwardStreamWithInitial(source, target string, plan requestPlan, callbackID string, dataOnly bool, release func(), initial []byte, initialDone, initialFailed bool) {
 	defer release()
 	emitted := false
 	for attempt := 0; ; attempt++ {
-		finished, streamErr := pumpStream(source, target, plan, dataOnly, &emitted, initial, initialDone)
-		initial, initialDone = nil, false
+		var outcome pumpOutcome
+		var streamErr error
+		if initialFailed {
+			outcome = pumpSourceError
+			initialFailed = false
+		} else {
+			outcome, streamErr = pumpStream(source, target, plan, dataOnly, &emitted, initial, initialDone)
+			initial, initialDone = nil, false
+		}
 		if source != "" {
 			closeSourceStream(source)
+			source = ""
 		}
-		if streamErr != nil {
+		switch outcome {
+		case pumpClassifiedError:
 			closeTargetStream(target, streamErr)
 			return
-		}
-		if finished && emitted {
+		case pumpEmitError:
 			closeTargetStream(target, nil)
 			return
+		case pumpEOF:
+			if emitted {
+				closeTargetStream(target, nil)
+				return
+			}
+		case pumpSourceError:
+			if emitted {
+				closeTargetStream(target, errors.New("upstream stream interrupted"))
+				return
+			}
 		}
 		if emitted || attempt >= len(emptyStreamWaits) {
 			closeTargetStream(target, errors.New("upstream stream closed before first payload"))
@@ -832,6 +881,7 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 		var raw []byte
 		var first []byte
 		var done bool
+		var initialFailed bool
 		isNonStream := response.StatusCode >= 400 || isJSONContentType(response.Headers)
 		if isNonStream {
 			var e error
@@ -844,11 +894,15 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 			var peekErr error
 			first, done, peekErr = peekStreamStart(response.StreamID)
 			if peekErr != nil {
+				// First read failed before any payload reached the client: close
+				// the broken upstream stream and let forwardStreamWithInitial run
+				// the bounded same-credential replay (emptyStreamWaits).
 				closeSourceStream(response.StreamID)
-				release()
-				return nil, pluginabi.NewError("transport_error", "ZCode upstream stream failed", 503)
-			}
-			if trimmed := bytes.TrimSpace(first); len(trimmed) > 0 && trimmed[0] == '{' {
+				response.StreamID = ""
+				first = nil
+				done = false
+				initialFailed = true
+			} else if trimmed := bytes.TrimSpace(first); len(trimmed) > 0 && trimmed[0] == '{' {
 				isNonStream = true
 				raw = first
 				if !done {
@@ -885,11 +939,11 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 			release()
 			return map[string]any{"headers": response.Headers, "chunks": []pluginapi.ExecutorStreamChunk{{Payload: raw}}}, nil
 		}
-		if done {
+		if done && response.StreamID != "" {
 			closeSourceStream(response.StreamID)
 			response.StreamID = ""
 		}
-		go forwardStreamWithInitial(response.StreamID, streamID, plan, callbackID, dataFramedChunks(req), release, first, done)
+		go forwardStreamWithInitial(response.StreamID, streamID, plan, callbackID, dataFramedChunks(req), release, first, done, initialFailed)
 		return map[string]any{"headers": response.Headers}, nil
 	}
 }

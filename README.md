@@ -131,6 +131,11 @@ Releases are created by GitHub Actions whenever a `v*` tag is pushed.
 | `team_language` | enum | `en` | `zh`, `en` |
 | `public_base_url` | string | empty | Legacy URL, accepted and validated for compatibility; unused by native OAuth |
 
+> **Upgrading from older versions:** If you previously pinned `app_version: 3.16.3`
+> in your config, remove the override or update it to `4.1.2`. If an earlier build
+> wrote `.zcode-risk-*.blocked` on a client-version `405` + `3012` rejection,
+> verify the account is not under genuine risk control before deleting the marker.
+
 ## Development
 
 The plugin implementation lives in [`go/`](go/). Tests run without network
