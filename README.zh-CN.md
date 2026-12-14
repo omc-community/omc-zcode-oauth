@@ -77,11 +77,13 @@ OAuth 发起和轮询使用 CPA 原生受认证管理 API，公共插件资源�
 ## 功能
 
 - Z.ai 与 BigModel OAuth，通过原生受认证入口登录，默认站点 Z.AI。
-- 个人 Coding Plan、团队席位与纯礼包凭证。
+- 个人 Coding Plan、团队席位与纯礼包凭证；当复制项目永久密钥被禁止（HTTP 403）时，
+  自动回退到短期项目访问令牌（project access token）并按凭证并发刷新。
 - 基于 ZCode 客户端目录的模型发现。
 - 纯礼包凭证将普通厂商模型名路由到礼包服务。
-- 流式与非流式 Anthropic Messages 请求。
-- 标准化的订阅、5 小时、每周、MCP 与礼包桶配额。
+- 流式与非流式 Anthropic Messages 请求，并隔离下游 WebSocket 握手头。
+- 标准化的订阅、5 小时、每周（同时兼容 `TOKENS_LIMIT` 与 `CREDIT_LIMIT`）、MCP 与礼包桶配额。
+- 个人 Coding Plan 的 5 小时与每周重置卡手动兑换。
 - 按凭证的并发控制。
 - ZCode 并发错误的有限重试，风控失效关闭（fail-closed）处理。ZCode 在配额或并发报错
   上给出 `Retry-After` 时，错误同时带上还剩多久，CPA 因此会让凭证休息，而不是在窗口内

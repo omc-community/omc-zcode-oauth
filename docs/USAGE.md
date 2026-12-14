@@ -216,18 +216,92 @@ pass that check, and a gift request never falls back to paid traffic.
 
 ## Quota
 
-`GET /v0/management/quota/providers` lists `zcode`. Fetch a credential's quota:
+On the v8 management API, fetch quota through the installed plugin:
+
+```text
+POST /v8/management/plugins/omc-zcode-oauth/quota
+{"auth_index":"<auth index>"}
+```
+
+All management requests require the server's management authentication.
+For legacy clients, `GET /v0/management/quota/providers` lists `zcode`, and
+quota can also be fetched through:
 
 ```text
 POST /v0/management/quota/fetch
 {"auth_index":"<auth index>"}
 ```
 
-The response contains the subscription, 5-hour and weekly Coding Plan windows,
+The response contains the subscription, 5-hour and weekly Coding Plan windows
+(both `TOKENS_LIMIT` percentages and `CREDIT_LIMIT` exact remaining credits),
 MCP usage as an informational bucket, live and pending gift buckets, personal
-reset counts, remaining gift tokens, pending claims and server-time offset.
+reset counts, remaining gift tokens, pending claims (omitted when zero) and
+server-time offset.
 Quota reads retain the credential's known subscription if an optional endpoint
-is unavailable. Resets stay on the vendor website.
+is unavailable, and do not depend on refreshing a project access token.
+
+### Manual reset cards
+
+Manual reset-card redemption is supported for personal Coding Plan credentials
+(both permanent API keys and project-token account sessions). Team and gift-only
+credentials do not support manual reset-card redemption and stay on the vendor
+website.
+
+There are two authenticated management paths:
+
+1. **Generic CPA quota reset (`POST /v0/management/quota/reset` or
+   `DELETE /v8/management/plugins/omc-zcode-oauth/quota`)**: automatically checks
+   which Coding Plan window is exhausted (preferring `WEEK` over `FIVE_HOUR` when
+   both are exhausted), refuses without spending a card if neither window is
+   exhausted, redeems the earliest-expiring eligible card, and CPA clears the
+   credential's routing cooldown.
+2. **Explicit window selection (`POST /v0/management/zcode/reset`)**: registered
+   exclusively under CPA's authenticated Management API (not a public resource).
+   Accepts an explicit `reset_type` (`FIVE_HOUR` or `WEEK`):
+
+```text
+POST /v0/management/zcode/reset
+{"auth_index":"<auth index>","reset_type":"FIVE_HOUR"}
+```
+
+`reset_type` is required and redeems one available, unexpired card of exactly
+that type (earliest expiry first, no fallback to the other window). Displayed
+reset counts apply the same expiry and eligibility checks as redemption. Each
+redemption serializes per credential to avoid double-spending and sends a stable
+UUID v4 idempotency key preserving the vendor grant type. On success, the
+plugin invokes CPA's `host.routing.reset_cooldown` callback best-effort so a
+cooled-down credential becomes routable immediately (if clearing cooldown fails,
+the consumed card is not rolled back and the response message reports it).
+
+> **Panel support note:** CPA's own Management Center and custom API clients can
+> call either the generic CPA quota reset endpoints or `POST /v0/management/zcode/reset`.
+> Oh-My-CPA currently marks plugin quota reset credits as unsupported and its
+> "Reset cooldown" action only clears CPA routing cooldown without spending a
+> vendor reset card.
+
+## Project access tokens
+
+If copying a project's permanent secret key is forbidden (HTTP 403), sign-in
+falls back to requesting a short-lived project access token with the account's
+business session (preserving team organization/project headers for team plans).
+The credential records the project key location and business session only when a
+paid personal or team subscription is actually chosen; gift-only credentials
+never retain project-token or business-session fields.
+
+Inference requests refresh expired project access tokens transparently through a
+per-credential singleflight cache so a stalled refresh never blocks unrelated
+accounts, and an upstream `401` invalidates the cached token for the next
+attempt. Existing credentials with permanent API keys continue to work
+unchanged.
+
+## Downstream transport isolation
+
+Requests arriving over a downstream WebSocket transport (such as `/v1/responses`
+over WebSocket) are stripped of hop-by-hop and WebSocket handshake headers
+(`Connection` and its nominated headers, `Upgrade`, `Sec-WebSocket-*`,
+`Transfer-Encoding`, `Content-Length`, `Host`, and proxy headers) regardless of
+header key casing before forwarding to the upstream Anthropic Messages HTTP
+endpoint.
 
 ## Error handling
 
@@ -270,8 +344,8 @@ and the operator has reviewed it.
   client-version rejection, verify the account is not actually under ZCode risk
   control before removing the corresponding `.blocked` marker file.
 
-Team reset counts are not generated because the stored credential does not
-contain the business token those endpoints require.
+Team reset-card counts and manual team resets are not exposed: personal
+reset-card endpoints only apply to personal Coding Plan credentials.
 
 ## Troubleshooting
 
