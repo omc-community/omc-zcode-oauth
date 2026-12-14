@@ -232,14 +232,11 @@ func resolveProjectToken(sender httpSender, c *credential) error {
 	}
 	pruneRejectedTokensLocked(pruneNow)
 	if err == nil {
-		projectTokens.entries[cacheKey] = flight.token
-		// Keep older rejected tokens (such as a revoked persisted token) in the
-		// rejected set; only clear the newly minted token if the server reissued it.
-		if set := projectTokens.rejected[cacheKey]; set != nil {
-			delete(set, token)
-			if len(set) == 0 {
-				delete(projectTokens.rejected, cacheKey)
-			}
+		if isTokenRejectedLocked(cacheKey, token, pruneNow) {
+			err = pluginabi.NewError("invalid_auth", "ZCode reissued a rejected project access token; sign in again", http.StatusUnauthorized)
+			flight.token, flight.err = projectToken{}, err
+		} else {
+			projectTokens.entries[cacheKey] = flight.token
 		}
 	}
 	delete(projectTokens.inFlight, cacheKey)

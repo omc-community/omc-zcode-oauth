@@ -185,14 +185,21 @@ func requireZCodeCredentialType(raw []byte) error {
 }
 
 func legacyResetConfirmed(env apiEnvelope, code string) bool {
-	if env.Success != nil {
-		return *env.Success
+	if env.Success != nil && !*env.Success {
+		return false
 	}
 	var data struct {
 		Success *bool `json:"success"`
 	}
-	if len(env.Data) > 0 && json.Unmarshal(env.Data, &data) == nil && data.Success != nil {
-		return *data.Success
+	hasDataSuccess := len(env.Data) > 0 && json.Unmarshal(env.Data, &data) == nil && data.Success != nil
+	if hasDataSuccess && !*data.Success {
+		return false
+	}
+	if env.Success != nil && *env.Success {
+		return true
+	}
+	if hasDataSuccess && *data.Success {
+		return true
 	}
 	return code == "0" || code == "200"
 }

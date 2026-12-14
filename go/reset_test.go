@@ -462,6 +462,8 @@ func TestLegacyResetConfirmationValidation(t *testing.T) {
 		{name: "empty body rejected", body: ``, wantOK: false},
 		{name: "explicit success false rejected", body: `{"code":200,"success":false,"msg":"denied"}`, wantOK: false},
 		{name: "data success false with code 0 rejected", body: `{"code":0,"data":{"success":false}}`, wantOK: false},
+		{name: "top-level success true overridden by data success false", body: `{"code":0,"success":true,"data":{"success":false}}`, wantOK: false},
+		{name: "top-level success false overrides data success true", body: `{"code":200,"success":false,"data":{"success":true}}`, wantOK: false},
 		{name: "code 200 with success true confirmed", body: `{"code":200,"success":true}`, wantOK: true, wantCooldown: true},
 		{name: "code 0 envelope confirmed", body: `{"code":0}`, wantOK: true, wantCooldown: true},
 		{name: "code 0 with empty object data confirmed", body: `{"code":0,"data":{}}`, wantOK: true, wantCooldown: true},

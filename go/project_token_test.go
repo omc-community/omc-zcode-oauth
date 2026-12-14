@@ -443,6 +443,40 @@ func TestProjectTokenCacheBoundaryShortTTLAnd401Invalidation(t *testing.T) {
 		}
 	})
 
+	t.Run("refresh reissuing an already-rejected token returns invalid_auth without caching it", func(t *testing.T) {
+		var refreshCalls atomic.Int32
+		sender := &fakeSender{reply: func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			refreshCalls.Add(1)
+			return jsonReply(`{"accessToken":"token-A","expiresIn":3600}`), nil
+		}}
+		stored := credential{
+			Site: "zai", Device: "dev", Business: "reissue-biz", KeyOrg: "org", KeyProject: "proj", KeyID: "reissue-id",
+			Key: "token-A", KeyExpires: time.Now().Unix() + 3600,
+		}
+		invalidateProjectToken(stored, "token-A")
+
+		next := stored
+		err := resolveProjectToken(sender, &next)
+		var perr *pluginabi.Error
+		if !errors.As(err, &perr) || perr.HTTPStatus != http.StatusUnauthorized || perr.Code != "invalid_auth" {
+			t.Fatalf("expected 401 invalid_auth when refresh returns rejected token-A, got %#v", err)
+		}
+		if refreshCalls.Load() != 1 {
+			t.Fatalf("expected 1 refresh attempt, got %d", refreshCalls.Load())
+		}
+		// Ensure token-A was not placed back into the active cache.
+		projectTokens.Lock()
+		_, cached := projectTokens.entries[projectTokenCacheKey(stored)]
+		stillRejected := isTokenRejectedLocked(projectTokenCacheKey(stored), "token-A", time.Now().Unix())
+		projectTokens.Unlock()
+		if cached {
+			t.Fatal("rejected reissued token must not be cached")
+		}
+		if !stillRejected {
+			t.Fatal("rejected token must remain in rejected set until expiry")
+		}
+	})
+
 	// Regression (P2-1): streaming 401 (both initial executeStream and replay
 	// openUpstreamStream) must invalidate the failed token BEFORE reading the
 	// error body, so a transport failure during readWholeStream does not lose
