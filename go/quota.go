@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
@@ -21,10 +23,27 @@ func secondsTime(v number) string {
 func metric(k, label, unit string, value float64) pluginapi.QuotaMetric {
 	return pluginapi.QuotaMetric{Key: k, Label: label, Value: value, Unit: unit, Format: "number"}
 }
+
+// codingPlanResetType maps vendor Coding Plan limit windows to their reset-card
+// type so quota rendering and automatic reset redemption always agree.
+func codingPlanResetType(limitType string, unit int, count float64) string {
+	if limitType != "TOKENS_LIMIT" && limitType != "CREDIT_LIMIT" {
+		return ""
+	}
+	switch {
+	case unit == 3 && (count == 5 || count == 0):
+		return "FIVE_HOUR"
+	case unit == 6 && (count == 1 || count == 0), unit == 4 && count == 7:
+		return "WEEK"
+	default:
+		return ""
+	}
+}
+
 func quotaFetch(req pluginapi.QuotaFetchRequest, sender httpSender) (pluginapi.QuotaFetchResponse, error) {
 	c, err := readCredential(req.StorageJSON)
 	if err != nil {
-		return pluginapi.QuotaFetchResponse{}, err
+		return pluginapi.QuotaFetchResponse{}, pluginabi.NewError("invalid_auth", "invalid ZCode credential", http.StatusUnauthorized)
 	}
 	out := pluginapi.QuotaFetchResponse{}
 	// OMC renders a bucket as "<group display name> · <window>" and prints the
@@ -33,12 +52,12 @@ func quotaFetch(req pluginapi.QuotaFetchRequest, sender httpSender) (pluginapi.Q
 	group := pluginapi.QuotaGroup{DisplayName: "ZCode"}
 	if c.Plan != "" {
 		tier := "Coding Plan"
-		if c.Key == "" {
+		if c.Key == "" && c.KeyID == "" {
 			tier = "Gift"
 		}
 		out.Subscription = &pluginapi.QuotaSubscription{Plan: c.Plan, TierName: tier}
 	}
-	if c.Key != "" {
+	if c.Key != "" || c.KeyID != "" {
 		root := c.root()
 		headers := teamHeaders(c, c.Org, c.Project)
 		target := root + "/api/monitor/usage/quota/limit"
@@ -50,75 +69,87 @@ func quotaFetch(req pluginapi.QuotaFetchRequest, sender httpSender) (pluginapi.Q
 				target = "https://open.bigmodel.cn/api/monitor/usage/quota/limit"
 			}
 		}
-		if raw, e := apiCall(sender, "GET", target, c.Key, "", headers, nil); e == nil {
-			var data struct {
-				Limits []struct {
-					Type       string  `json:"type"`
-					Unit       int     `json:"unit"`
-					Number     float64 `json:"number"`
-					Percentage number  `json:"percentage"`
-					NextReset  number  `json:"nextResetTime"`
-				} `json:"limits"`
-			}
-			if json.Unmarshal(raw, &data) == nil {
-				for _, limit := range data.Limits {
-					if !limit.Percentage.Known {
-						continue
+		auth := c.Key
+		if c.KeyID != "" {
+			auth = strings.TrimPrefix(c.Business, "Bearer ")
+		}
+		if auth != "" {
+			if raw, e := apiCall(sender, "GET", target, auth, "", headers, nil); e == nil {
+				var data struct {
+					Limits []struct {
+						Type       string  `json:"type"`
+						Unit       int     `json:"unit"`
+						Number     float64 `json:"number"`
+						Percentage number  `json:"percentage"`
+						Total      number  `json:"usage"`
+						Remaining  number  `json:"remaining"`
+						NextReset  number  `json:"nextResetTime"`
+					} `json:"limits"`
+				}
+				if json.Unmarshal(raw, &data) == nil {
+					for _, limit := range data.Limits {
+						if !limit.Percentage.Known && !(limit.Type == "CREDIT_LIMIT" && limit.Total.Known && limit.Total.Value > 0 && limit.Remaining.Known) {
+							continue
+						}
+						name := ""
+						desc := ""
+						switch {
+						case limit.Type == "TIME_LIMIT":
+							name = "MCP"
+							desc = "MCP usage; not a model limit"
+						case codingPlanResetType(limit.Type, limit.Unit, limit.Number) == "FIVE_HOUR":
+							// Percentage-only windows name the window instead of inventing token totals.
+							name = "5h"
+							desc = "Coding Plan 5-hour window"
+						case codingPlanResetType(limit.Type, limit.Unit, limit.Number) == "WEEK":
+							name = "Weekly"
+							desc = "Coding Plan weekly window"
+						default:
+							continue
+						}
+						reset := ""
+						if limit.NextReset.Known && limit.NextReset.Value > 0 {
+							reset = time.UnixMilli(int64(limit.NextReset.Value)).UTC().Format(time.RFC3339)
+						}
+						fraction := clamp(1 - limit.Percentage.Value/100)
+						if limit.Type == "CREDIT_LIMIT" && limit.Total.Known && limit.Total.Value > 0 && limit.Remaining.Known {
+							fraction = clamp(limit.Remaining.Value / limit.Total.Value)
+							desc = name + ": " + formatAmount(limit.Remaining.Value) + " / " + formatAmount(limit.Total.Value) + " credits left"
+						}
+						group.Buckets = append(group.Buckets, pluginapi.QuotaBucket{Window: name, RemainingFraction: fraction, ResetTime: reset, Description: desc})
 					}
-					name := ""
-					desc := ""
-					switch {
-					case limit.Type == "TIME_LIMIT":
-						name = "MCP"
-						desc = "MCP usage; not a model limit"
-					case limit.Type == "TOKENS_LIMIT" && limit.Unit == 3 && (limit.Number == 5 || limit.Number == 0):
-						// The vendor reports a percentage only, so the description
-						// names the window instead of inventing token totals.
-						name = "5h"
-						desc = "Coding Plan 5-hour window"
-					case limit.Type == "TOKENS_LIMIT" && ((limit.Unit == 6 && (limit.Number == 1 || limit.Number == 0)) || (limit.Unit == 4 && limit.Number == 7)):
-						name = "Weekly"
-						desc = "Coding Plan weekly window"
-					default:
-						continue
-					}
-					reset := ""
-					if limit.NextReset.Known && limit.NextReset.Value > 0 {
-						reset = time.UnixMilli(int64(limit.NextReset.Value)).UTC().Format(time.RFC3339)
-					}
-					group.Buckets = append(group.Buckets, pluginapi.QuotaBucket{Window: name, RemainingFraction: clamp(1 - limit.Percentage.Value/100), ResetTime: reset, Description: desc})
 				}
 			}
 		}
-		// Team resets require a business token in the reference implementation;
-		// the requested storage schema does not retain it. Do not guess its auth.
+		// Reset-card lookup and redemption are personal Coding Plan operations only;
+		// team credentials do not report personal reset cards.
 		if c.Org == "" && c.Project == "" {
-			resetRoot := root
-			if c.Site == "bigmodel" {
-				resetRoot = "https://open.bigmodel.cn"
-			}
-			if raw, e := apiCall(sender, "GET", resetRoot+"/api/biz/customer-package-reset/list?targetType=PERSONAL", c.Key, "", nil, nil); e == nil {
-				var d struct {
-					Five []struct {
-						Available bool `json:"available"`
-					} `json:"fiveHourResets"`
-					Weekly []struct {
-						Available bool `json:"available"`
-					} `json:"weekResets"`
+			if c.KeyID == "" {
+				resetRoot := root
+				if c.Site == "bigmodel" {
+					resetRoot = "https://open.bigmodel.cn"
 				}
-				if json.Unmarshal(raw, &d) == nil {
-					f, w := 0, 0
-					for _, x := range d.Five {
-						if x.Available {
-							f++
-						}
+				if raw, e := apiCall(sender, "GET", resetRoot+"/api/biz/customer-package-reset/list?targetType=PERSONAL", c.Key, "", nil, nil); e == nil {
+					var d struct {
+						Five   []resetCard `json:"fiveHourResets"`
+						Weekly []resetCard `json:"weekResets"`
 					}
-					for _, x := range d.Weekly {
-						if x.Available {
-							w++
-						}
+					if json.Unmarshal(raw, &d) == nil {
+						now := time.Now()
+						out.Summary = append(out.Summary, metric("five_hour_resets", "5h resets", "", float64(usableResetCards(d.Five, now))), metric("weekly_resets", "Weekly resets", "", float64(usableResetCards(d.Weekly, now))))
 					}
-					out.Summary = append(out.Summary, metric("five_hour_resets", "5h resets", "", float64(f)), metric("weekly_resets", "Weekly resets", "", float64(w)))
+				}
+			} else if c.JWT != "" && c.Business != "" {
+				h := mapHeadersForAccountReset(c)
+				if raw, e := apiCall(sender, "GET", zcodeRoot+"/api/v1/coding-plan/reset/status", "Bearer "+c.JWT, c.Device, h, nil); e == nil {
+					var status struct {
+						Five []accountResetCard `json:"available_five_hour_resets"`
+						Week []accountResetCard `json:"available_week_resets"`
+					}
+					if json.Unmarshal(raw, &status) == nil {
+						now := time.Now()
+						out.Summary = append(out.Summary, metric("five_hour_resets", "5h resets", "", float64(usableAccountResetCards(status.Five, now))), metric("weekly_resets", "Weekly resets", "", float64(usableAccountResetCards(status.Week, now))))
+					}
 				}
 			}
 		}
@@ -193,7 +224,9 @@ func quotaFetch(req pluginapi.QuotaFetchRequest, sender httpSender) (pluginapi.Q
 						n++
 					}
 				}
-				out.Summary = append(out.Summary, metric("pending_claims", "Plans to claim", "", float64(n)))
+				if n > 0 {
+					out.Summary = append(out.Summary, metric("pending_claims", "Plans to claim", "", float64(n)))
+				}
 			}
 		}
 	}
@@ -293,8 +326,5 @@ func formatAmount(v float64) string {
 	return b.String()
 }
 func quotaDescription() pluginapi.QuotaDescribeResponse {
-	return pluginapi.QuotaDescribeResponse{SupportedProviders: []string{"zcode"}, DisplayName: "ZCode", SupportsReset: false}
-}
-func quotaReset() pluginapi.QuotaResetResponse {
-	return pluginapi.QuotaResetResponse{Success: false, Message: fmt.Sprintf("Reset quota on the vendor website")}
+	return pluginapi.QuotaDescribeResponse{SupportedProviders: []string{"zcode"}, DisplayName: "ZCode", SupportsReset: true}
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -124,7 +125,7 @@ func TestQuotaSummaryKeysAreUniqueAndStable(t *testing.T) {
 		case strings.Contains(r.URL, "/usage/quota/limit"):
 			return jsonReply(fmt.Sprintf(`{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":20,"nextResetTime":%d},{"type":"TOKENS_LIMIT","unit":6,"number":1,"percentage":60},{"type":"TIME_LIMIT","unit":5,"number":1,"percentage":25}]}`, (now+3600)*1000)), nil
 		case strings.Contains(r.URL, "customer-package-reset/list"):
-			return jsonReply(`{"fiveHourResets":[{"available":true},{"available":false}],"weekResets":[{"available":true}]}`), nil
+			return jsonReply(`{"fiveHourResets":[{"recordId":1,"available":true,"expireTime":"2099-01-01 00:00:00"},{"available":false}],"weekResets":[{"recordId":1,"available":true,"expireTime":"2099-01-01 00:00:00"}]}`), nil
 		case strings.Contains(r.URL, "billing/balance"):
 			return jsonReply(fixtureBalance(now)), nil
 		case strings.Contains(r.URL, "billing/preview"):
@@ -199,5 +200,141 @@ func TestFormatAmountWritesGiftCounts(t *testing.T) {
 		if got := formatAmount(value); got != want {
 			t.Errorf("formatAmount(%v) = %q, want %q", value, got, want)
 		}
+	}
+}
+
+func TestCreditQuotaWindowsUseExactRemainingCredits(t *testing.T) {
+	sender := &fakeSender{reply: func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		if strings.Contains(r.URL, "/usage/quota/limit") {
+			return jsonReply(`{"limits":[{"type":"CREDIT_LIMIT","unit":3,"number":5,"usage":12000,"currentValue":3329,"remaining":8670,"percentage":27,"nextResetTime":1796761297261},{"type":"CREDIT_LIMIT","unit":6,"number":1,"usage":60000,"currentValue":35256,"remaining":24743,"percentage":58,"nextResetTime":1797295579999}]}`), nil
+		}
+		return jsonReply(`{"fiveHourResets":[],"weekResets":[]}`), nil
+	}}
+	q, err := quotaFetch(pluginapi.QuotaFetchRequest{StorageJSON: storage(credential{Site: "zai", Device: "synthetic-device", Key: "synthetic-key"})}, sender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(q.Groups) != 1 || len(q.Groups[0].Buckets) != 2 {
+		t.Fatalf("missing credit windows: %+v", q.Groups)
+	}
+	for i, want := range []struct {
+		name, desc string
+		fraction   float64
+	}{
+		{"5h", "5h: 8,670 / 12,000 credits left", 8670.0 / 12000},
+		{"Weekly", "Weekly: 24,743 / 60,000 credits left", 24743.0 / 60000},
+	} {
+		got := q.Groups[0].Buckets[i]
+		if got.Window != want.name || got.Description != want.desc || got.RemainingFraction != want.fraction || got.ResetTime == "" {
+			t.Fatalf("incorrect credit bucket: %+v", got)
+		}
+	}
+}
+
+// Regression (P1-3): team credentials backed by project tokens must never query
+// personal reset-card status, and quotaFetch must not invoke resolveProjectToken
+// because quota endpoints authenticate with Business/JWT rather than c.Key.
+func TestQuotaFetchTeamProjectTokenSkipsPersonalResetsAndTokenRefresh(t *testing.T) {
+	sender := &fakeSender{reply: func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		switch {
+		case strings.Contains(r.URL, "/access_tokens"):
+			t.Fatalf("quotaFetch must not refresh project access token: %s", r.URL)
+		case strings.Contains(r.URL, "/coding-plan/reset/status"), strings.Contains(r.URL, "customer-package-reset/list"):
+			t.Fatalf("team credential must not query personal reset cards: %s", r.URL)
+		case strings.Contains(r.URL, "/usage/quota/limit"):
+			if !strings.Contains(r.URL, "type=2") || r.Headers.Get("Authorization") != "synthetic-business" || r.Headers.Get("Bigmodel-Organization") != "team-org" || r.Headers.Get("Bigmodel-Project") != "team-project" {
+				t.Fatalf("wrong team quota request: url=%s headers=%v", r.URL, r.Headers)
+			}
+			return jsonReply(`{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":15}]}`), nil
+		case strings.Contains(r.URL, "/billing/balance"):
+			return jsonReply(`{"plans":[],"balances":[]}`), nil
+		case strings.Contains(r.URL, "/billing/preview"):
+			return jsonReply(`{"plans":[]}`), nil
+		}
+		return pluginapi.HTTPResponse{}, fmt.Errorf("unexpected request %s", r.URL)
+	}}
+	cred := credential{
+		Site: "zai", Device: "synthetic-device", Plan: "GLM Coding Team",
+		Key: "expired-key", KeyID: "team-key-id", KeyOrg: "team-org", KeyProject: "team-project", KeyExpires: 1,
+		Business: "Bearer synthetic-business", Org: "team-org", Project: "team-project", JWT: "synthetic-jwt",
+	}
+	q, err := quotaFetch(pluginapi.QuotaFetchRequest{StorageJSON: storage(cred)}, sender)
+	if err != nil {
+		t.Fatalf("quotaFetch failed: %v", err)
+	}
+	if len(q.Groups) != 1 || len(q.Groups[0].Buckets) != 1 || q.Groups[0].Buckets[0].Window != "5h" {
+		t.Fatalf("unexpected team quota groups: %+v", q.Groups)
+	}
+	for _, m := range q.Summary {
+		if m.Key == "five_hour_resets" || m.Key == "weekly_resets" || m.Key == "pending_claims" || m.Key == "subscription_period_end" || m.Format == "date" {
+			t.Fatalf("unexpected summary metric on team credential: %+v", m)
+		}
+	}
+}
+
+// Regression (P1-3 + P0-3): zero pending_claims is omitted to reduce UI noise,
+// and no metric with format "date" is emitted.
+func TestQuotaFetchOmitsZeroPendingClaimsAndNeverEmitsDateFormat(t *testing.T) {
+	now := time.Now().Unix()
+	sender := &fakeSender{reply: func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		switch {
+		case strings.Contains(r.URL, "/access_tokens"):
+			return pluginapi.HTTPResponse{StatusCode: 503, Body: []byte(`{"code":503,"msg":"unavailable"}`)}, nil
+		case strings.Contains(r.URL, "/usage/quota/limit"):
+			return jsonReply(`{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":30}]}`), nil
+		case strings.Contains(r.URL, "/coding-plan/reset/status"):
+			return jsonReply(fmt.Sprintf(`{"available_five_hour_resets":[{"expire_at":%d}],"available_week_resets":[]}`, (now+3600)*1000)), nil
+		case strings.Contains(r.URL, "/billing/balance"):
+			return jsonReply(`{"plans":[],"balances":[]}`), nil
+		case strings.Contains(r.URL, "/billing/preview"):
+			return jsonReply(`{"plans":[]}`), nil
+		}
+		return pluginapi.HTTPResponse{}, fmt.Errorf("unexpected request %s", r.URL)
+	}}
+	cred := credential{
+		Site: "zai", Device: "synthetic-device", Plan: "Coding Pro",
+		Key: "expired-key", KeyID: "personal-key-id", KeyOrg: "org", KeyProject: "proj", KeyExpires: 1,
+		Business: "Bearer synthetic-business", JWT: "synthetic-jwt",
+	}
+	q, err := quotaFetch(pluginapi.QuotaFetchRequest{StorageJSON: storage(cred)}, sender)
+	if err != nil {
+		t.Fatalf("quotaFetch failed when access_tokens endpoint is down: %v", err)
+	}
+	seen := map[string]float64{}
+	for _, m := range q.Summary {
+		if m.Format == "date" || m.Key == "subscription_period_end" {
+			t.Fatalf("unsupported date metric emitted: %+v", m)
+		}
+		seen[m.Key] = m.Value
+	}
+	if _, ok := seen["pending_claims"]; ok {
+		t.Fatalf("zero pending_claims should be omitted, got summary=%+v", q.Summary)
+	}
+	if seen["five_hour_resets"] != 1 || seen["weekly_resets"] != 0 {
+		t.Fatalf("personal account reset counts wrong: %+v", seen)
+	}
+}
+
+// Regression (P2-4): quota.fetch RPC forwards host_callback_id to the sender.
+func TestQuotaFetchRPCForwardsCallbackID(t *testing.T) {
+	orig := makeSender
+	t.Cleanup(func() { makeSender = orig })
+	var gotCallback string
+	makeSender = func(callbackID string) httpSender {
+		gotCallback = callbackID
+		return &fakeSender{reply: func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			return jsonReply(`{"limits":[]}`), nil
+		}}
+	}
+	raw, _ := json.Marshal(rpcQuota{
+		QuotaFetchRequest: pluginapi.QuotaFetchRequest{StorageJSON: storage(credential{Site: "zai", Device: "dev", Key: "key"})},
+		CallbackID:        "cb-quota-fetch-42",
+	})
+	env := callPluginEnvelope("quota.fetch", raw)
+	if !env.OK {
+		t.Fatalf("quota.fetch envelope failed: %+v", env.Error)
+	}
+	if gotCallback != "cb-quota-fetch-42" {
+		t.Fatalf("callbackID = %q, want cb-quota-fetch-42", gotCallback)
 	}
 }
