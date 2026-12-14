@@ -2,6 +2,7 @@
 // Usage: node scripts/extract-vendor-prompt.mjs <path-to-zcode.cjs> <output.json>
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import vm from 'node:vm';
 
 const [bundlePath, output] = process.argv.slice(2);
 if (!bundlePath || !output) throw new Error('zcode.cjs path and output path required');
@@ -14,7 +15,7 @@ function extractStringVar(varName, anchor) {
   const re = new RegExp(`\\b${varName}=("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|\\\`(?:[^\\\`\\\\]|\\\\.|\\r|\\n)*\\\`)`);
   const m = window.match(re);
   if (!m) throw new Error(`missing string variable ${varName} near ${anchor}`);
-  return Function(`"use strict"; return (${m[1]});`)();
+  return vm.runInNewContext(`"use strict"; (${m[1]})`, {});
 }
 
 function extractArrayJoin(varName, anchor) {
@@ -24,17 +25,18 @@ function extractArrayJoin(varName, anchor) {
   const re = new RegExp(`\\b${varName}=(\\[[\\s\\S]*?\\]\\.join\\([^)]*\\))`);
   const m = window.match(re);
   if (!m) throw new Error(`missing array variable ${varName} near ${anchor}`);
-  return Function(`"use strict"; return (${m[1]});`)();
+  return vm.runInNewContext(`"use strict"; (${m[1]})`, {});
 }
 
 const cliPrefix = extractStringVar('sac', 'buildCliPrefixSection');
 const identityLead = extractStringVar('aac', 'buildIdentityPrompt');
 const securityNotice = extractStringVar('vYo', 'buildSecurityNotice');
 const harnessFnIdx = src.indexOf('buildCliPrefixSection');
+if (harnessFnIdx < 0) throw new Error('missing anchor: buildCliPrefixSection');
 const harnessWindow = src.slice(harnessFnIdx, harnessFnIdx + 2500);
 const harnessMatch = harnessWindow.match(/function [A-Za-z0-9_$]+\(e=!0\)\{return(\[[\s\S]*?\]\.join\([^)]*\))\}/);
 if (!harnessMatch) throw new Error('missing buildHarnessBlock');
-const harness = Function('e', `"use strict"; return (${harnessMatch[1]});`)(false);
+const harness = vm.runInNewContext(`"use strict"; ((e) => (${harnessMatch[1]}))(false)`, {});
 const identity = `\n${identityLead}\n\n${securityNotice}\n\n${harness}`;
 
 const acc = extractStringVar('acc', 'buildDynamicBehaviorSection');

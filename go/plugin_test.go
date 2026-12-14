@@ -319,12 +319,14 @@ func TestGiftOnlyModelsListOnlyUsableBuckets(t *testing.T) {
 
 func TestStreamReplaysUpstreamClosedBeforeFirstPayload(t *testing.T) {
 	oldWait := waitFunc
-	oldRead, oldEmit, oldOpen := readStreamChunk, emitStreamChunk, openSourceStream
+	oldRead, oldCloseSrc, oldEmit, oldCloseTgt, oldOpen := readStreamChunk, closeSourceStream, emitStreamChunk, closeTargetStream, openSourceStream
 	defer func() {
 		waitFunc = oldWait
-		readStreamChunk, emitStreamChunk, openSourceStream = oldRead, oldEmit, oldOpen
+		readStreamChunk, closeSourceStream, emitStreamChunk, closeTargetStream, openSourceStream = oldRead, oldCloseSrc, oldEmit, oldCloseTgt, oldOpen
 	}()
 	waitFunc = func(time.Duration) {}
+	closeSourceStream = func(string) {}
+	closeTargetStream = func(string, error) {}
 
 	reads := map[string][]hostReadResponse{
 		"1": {{Done: true}},
@@ -366,10 +368,12 @@ func TestStreamReplaysUpstreamClosedBeforeFirstPayload(t *testing.T) {
 }
 
 func TestStreamNeverReplaysAfterPayload(t *testing.T) {
-	oldRead, oldEmit, oldOpen := readStreamChunk, emitStreamChunk, openSourceStream
+	oldRead, oldCloseSrc, oldEmit, oldCloseTgt, oldOpen := readStreamChunk, closeSourceStream, emitStreamChunk, closeTargetStream, openSourceStream
 	defer func() {
-		readStreamChunk, emitStreamChunk, openSourceStream = oldRead, oldEmit, oldOpen
+		readStreamChunk, closeSourceStream, emitStreamChunk, closeTargetStream, openSourceStream = oldRead, oldCloseSrc, oldEmit, oldCloseTgt, oldOpen
 	}()
+	closeSourceStream = func(string) {}
+	closeTargetStream = func(string, error) {}
 	reads := 0
 	readStreamChunk = func(string) (hostReadResponse, error) {
 		reads++
@@ -391,12 +395,14 @@ func TestStreamNeverReplaysAfterPayload(t *testing.T) {
 
 func TestStreamGivesUpAfterBoundedEmptyReplays(t *testing.T) {
 	oldWait := waitFunc
-	oldRead, oldEmit, oldOpen := readStreamChunk, emitStreamChunk, openSourceStream
+	oldRead, oldCloseSrc, oldEmit, oldCloseTgt, oldOpen := readStreamChunk, closeSourceStream, emitStreamChunk, closeTargetStream, openSourceStream
 	defer func() {
 		waitFunc = oldWait
-		readStreamChunk, emitStreamChunk, openSourceStream = oldRead, oldEmit, oldOpen
+		readStreamChunk, closeSourceStream, emitStreamChunk, closeTargetStream, openSourceStream = oldRead, oldCloseSrc, oldEmit, oldCloseTgt, oldOpen
 	}()
 	waitFunc = func(time.Duration) {}
+	closeSourceStream = func(string) {}
+	closeTargetStream = func(string, error) {}
 	readStreamChunk = func(string) (hostReadResponse, error) {
 		return hostReadResponse{Done: true}, nil
 	}
@@ -631,8 +637,14 @@ func TestErrorClassification(t *testing.T) {
 		{"quota", 200, `{"error":{"code":1005}}`, "quota_exhausted", 429, false, false, true},
 		{"generic 429", 429, `{}`, "quota_exhausted", 429, false, false, true},
 		{"risk", 405, `{"code":3012}`, "force_cooldown", 403, false, true, false},
-		{"unsupported client", 405, `{"code":3012,"msg":"Unsupported client. Please use the official ZCode client."}`, "unsupported_client", 400, false, false, false},
+		{"unsupported client", 405, `{"code":3012,"msg":"Unsupported client. Please use the official ZCode client."}`, pluginabi.ErrorCodeRequestScoped, 502, false, false, false},
+		{"client is not supported", 405, `{"code":3012,"msg":"This client is not supported. Please upgrade."}`, pluginabi.ErrorCodeRequestScoped, 502, false, false, false},
+		{"client not supported", 405, `{"code":3012,"msg":"Client not supported"}`, pluginabi.ErrorCodeRequestScoped, 502, false, false, false},
 		{"empty envelope", 200, `{"code":0,"msg":"","logid":"20261206094640"}`, "empty_response", 502, false, false, false},
+		{"empty envelope null fields", 200, `{"code":0,"type":null,"content":null}`, "empty_response", 502, false, false, false},
+		{"blank 200 body", 200, "   \n\t ", "empty_response", 502, false, false, false},
+		{"valid message with code 0", 200, `{"code":0,"type":"message","content":[]}`, "", 0, false, false, false},
+		{"valid anthropic message", 200, `{"type":"message","content":[{"type":"text","text":"ok"}]}`, "", 0, false, false, false},
 		{"unusual", 403, `{"message":"unusual activity"}`, "force_cooldown", 403, false, true, false},
 		{"WAF", 403, `<html>errors.aliyun.com</html>`, "request_scoped", 400, false, false, false},
 		{"5xx", 503, `{}`, "upstream_error", 503, false, false, false},
@@ -646,6 +658,9 @@ func TestErrorClassification(t *testing.T) {
 			var perr *pluginabi.Error
 			if err := decisionError(d); !errors.As(err, &perr) || perr.CredentialScoped != tc.wide {
 				t.Fatalf("decisionError=%#v", err)
+			}
+			if tc.want == pluginabi.ErrorCodeRequestScoped && !perr.IsRequestScoped() {
+				t.Fatalf("expected request_scoped error, got %#v", perr)
 			}
 		})
 	}
@@ -788,25 +803,413 @@ func TestUnsupportedClientAndEmptyEnvelopeDoNotBlockAccount(t *testing.T) {
 		case 1:
 			return pluginapi.HTTPResponse{StatusCode: 405, Headers: http.Header{"Content-Type": {"application/json"}}, Body: []byte(`{"code":3012,"msg":"Unsupported client. Please use the official ZCode client."}`)}, nil
 		case 2:
+			return pluginapi.HTTPResponse{StatusCode: 405, Headers: http.Header{"Content-Type": {"application/json"}}, Body: []byte(`{"code":3012,"msg":"This client is not supported. Please update."}`)}, nil
+		case 3:
 			return pluginapi.HTTPResponse{StatusCode: 200, Headers: http.Header{"Content-Type": {"application/json"}}, Body: []byte(`{"code":0,"msg":"","logid":"short-circuit"}`)}, nil
+		case 4:
+			return pluginapi.HTTPResponse{StatusCode: 200, Headers: http.Header{"Content-Type": {"application/json"}}, Body: []byte(`{"code":0,"type":null,"content":null}`)}, nil
+		case 5:
+			return pluginapi.HTTPResponse{StatusCode: 200, Headers: http.Header{"Content-Type": {"application/json"}}, Body: []byte("  \n ")}, nil
 		default:
 			return pluginapi.HTTPResponse{StatusCode: 200, Headers: http.Header{"Content-Type": {"application/json"}}, Body: []byte(`{"type":"message","content":[{"type":"text","text":"ok"}]}`)}, nil
 		}
 	}}
 	c := credential{Site: "bigmodel", Key: "fixture-key", Device: "fixture-device", UID: "not-blocked"}
 	req := pluginapi.ExecutorRequest{AuthID: "client-check", Model: "glm-5.4", StorageJSON: storage(c), Payload: []byte(`{"model":"glm-5.4","messages":[{"role":"user","content":"ping"}]}`)}
-	if _, err := execute(req, sender); err == nil || !strings.Contains(err.Error(), "check app_version") {
-		t.Fatalf("unsupported client did not fail with version guidance: %v", err)
+	for _, label := range []string{"Unsupported client", "This client is not supported"} {
+		_, err := execute(req, sender)
+		var perr *pluginabi.Error
+		if !errors.As(err, &perr) || perr.Code != pluginabi.ErrorCodeRequestScoped || !perr.IsRequestScoped() || perr.HTTPStatus != 502 || !strings.Contains(perr.Message, "check app_version") {
+			t.Fatalf("%s did not return request_scoped 502 with version guidance: %#v", label, err)
+		}
 	}
-	if _, err := execute(req, sender); err == nil || !strings.Contains(err.Error(), "empty response envelope") {
-		t.Fatalf("empty gateway envelope was accepted as a valid message: %v", err)
+	for _, label := range []string{"empty envelope", "null-field envelope", "blank 200 body"} {
+		_, err := execute(req, sender)
+		var perr *pluginabi.Error
+		if !errors.As(err, &perr) || perr.Code != "empty_response" || perr.HTTPStatus != 502 {
+			t.Fatalf("%s was not rejected as 502 empty_response: %#v", label, err)
+		}
 	}
 	if blocked, err := blockedAccount(c, "client-check"); err != nil || blocked {
 		t.Fatalf("protocol/envelope errors must not block the account: blocked=%v err=%v", blocked, err)
 	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".blocked") {
+			t.Fatalf("unexpected risk marker written: %s", e.Name())
+		}
+	}
 	resp, err := execute(req, sender)
 	if err != nil || !bytes.Contains(resp.Payload, []byte(`"ok"`)) || resp.Metadata["upstream_model"] != "GLM-5.4" {
 		t.Fatalf("account could not execute after protocol/envelope errors: resp=%+v err=%v", resp, err)
+	}
+}
+
+func TestExecuteStreamRejectsEmptyGatewayEnvelope(t *testing.T) {
+	cases := []struct {
+		name        string
+		contentType string
+		chunks      []hostReadResponse
+	}{
+		{
+			name:        "200 application/json empty envelope",
+			contentType: "application/json",
+			chunks: []hostReadResponse{
+				{Payload: []byte(`{"code":0,"msg":"","logid":"json-short-circuit"}`), Done: true},
+			},
+		},
+		{
+			name:        "200 text/event-stream mislabeled empty envelope",
+			contentType: "text/event-stream",
+			chunks: []hostReadResponse{
+				{Payload: []byte(`{"code":0,`)},
+				{Payload: []byte(`"msg":"","logid":"sse-short-circuit"}`), Done: true},
+			},
+		},
+		{
+			name:        "200 missing content-type null-field envelope",
+			contentType: "",
+			chunks: []hostReadResponse{
+				{Payload: []byte(`{"code":0,"type":null,"content":null}`), Done: true},
+			},
+		},
+		{
+			name:        "200 text/plain empty envelope",
+			contentType: "text/plain",
+			chunks: []hostReadResponse{
+				{Payload: []byte(`{"code":0,"msg":"","logid":"plain-short-circuit"}`), Done: true},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			setAuthDir(dir)
+			oldDo, oldRead, oldCloseSrc, oldEmit, oldCloseTgt := doHostStream, readStreamChunk, closeSourceStream, emitStreamChunk, closeTargetStream
+			defer func() {
+				doHostStream, readStreamChunk, closeSourceStream, emitStreamChunk, closeTargetStream = oldDo, oldRead, oldCloseSrc, oldEmit, oldCloseTgt
+			}()
+
+			queue := append([]hostReadResponse(nil), tc.chunks...)
+			var closedSource bool
+			var emittedCount int
+			doHostStream = func(plan requestPlan, callbackID string) (hostStreamResponse, error) {
+				headers := http.Header{}
+				if tc.contentType != "" {
+					headers.Set("Content-Type", tc.contentType)
+				}
+				return hostStreamResponse{StatusCode: 200, Headers: headers, StreamID: "up-1"}, nil
+			}
+			readStreamChunk = func(id string) (hostReadResponse, error) {
+				if id != "up-1" || len(queue) == 0 {
+					t.Fatalf("unexpected read on stream %q", id)
+				}
+				next := queue[0]
+				queue = queue[1:]
+				return next, nil
+			}
+			closeSourceStream = func(id string) {
+				if id == "up-1" {
+					closedSource = true
+				}
+			}
+			emitStreamChunk = func(_ string, payload []byte) error {
+				emittedCount++
+				t.Errorf("unexpected stream emit: %q", payload)
+				return nil
+			}
+			closeTargetStream = func(_ string, err error) {
+				t.Errorf("unexpected async target close: %v", err)
+			}
+
+			c := credential{Site: "bigmodel", Key: "fixture-key", Device: "fixture-device", UID: "stream-empty-" + tc.name}
+			req := pluginapi.ExecutorRequest{
+				AuthID:      "stream-check-" + tc.name,
+				Model:       "glm-5.4",
+				StorageJSON: storage(c),
+				Payload:     []byte(`{"model":"glm-5.4","stream":true,"messages":[{"role":"user","content":"hi"}]}`),
+			}
+			res, err := executeStream(req, "cb-1", "target-1", &fakeSender{reply: func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+				t.Fatal("paid stream should not call balance sender")
+				return pluginapi.HTTPResponse{}, nil
+			}})
+			if res != nil {
+				t.Fatalf("expected nil result, got %#v", res)
+			}
+			var perr *pluginabi.Error
+			if !errors.As(err, &perr) || perr.Code != "empty_response" || perr.HTTPStatus != 502 {
+				t.Fatalf("executeStream error = %#v, want 502 empty_response", err)
+			}
+			if emittedCount != 0 {
+				t.Fatalf("emitted %d chunks for empty gateway envelope", emittedCount)
+			}
+			if !closedSource {
+				t.Fatal("upstream stream was not closed")
+			}
+			if blocked, berr := blockedAccount(c, req.AuthID); berr != nil || blocked {
+				t.Fatalf("empty gateway envelope must not block account: blocked=%v err=%v", blocked, berr)
+			}
+			entries, rerr := os.ReadDir(dir)
+			if rerr != nil {
+				t.Fatal(rerr)
+			}
+			for _, e := range entries {
+				if strings.HasSuffix(e.Name(), ".blocked") {
+					t.Fatalf("unexpected risk marker written: %s", e.Name())
+				}
+			}
+		})
+	}
+}
+
+func TestExecuteStreamForwardsNormalSSE(t *testing.T) {
+	setAuthDir(t.TempDir())
+	oldDo, oldRead, oldCloseSrc, oldEmit, oldCloseTgt := doHostStream, readStreamChunk, closeSourceStream, emitStreamChunk, closeTargetStream
+	defer func() {
+		doHostStream, readStreamChunk, closeSourceStream, emitStreamChunk, closeTargetStream = oldDo, oldRead, oldCloseSrc, oldEmit, oldCloseTgt
+	}()
+
+	queue := []hostReadResponse{
+		{Payload: []byte("event: message_start\ndata: {\"type\":\"message_start\"}\n\n")},
+		{Payload: []byte("event: content_block_delta\ndata: {\"type\":\"content_block_delta\"}\n\n"), Done: true},
+	}
+	var mu sync.Mutex
+	var emitted [][]byte
+	doneCh := make(chan error, 1)
+	doHostStream = func(plan requestPlan, callbackID string) (hostStreamResponse, error) {
+		return hostStreamResponse{
+			StatusCode: 200,
+			Headers:    http.Header{"Content-Type": {"text/event-stream"}},
+			StreamID:   "sse-1",
+		}, nil
+	}
+	readStreamChunk = func(id string) (hostReadResponse, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		next := queue[0]
+		queue = queue[1:]
+		return next, nil
+	}
+	closeSourceStream = func(string) {}
+	emitStreamChunk = func(_ string, payload []byte) error {
+		mu.Lock()
+		emitted = append(emitted, append([]byte(nil), payload...))
+		mu.Unlock()
+		return nil
+	}
+	closeTargetStream = func(_ string, err error) {
+		doneCh <- err
+	}
+
+	c := credential{Site: "bigmodel", Key: "fixture-key", Device: "fixture-device", UID: "stream-ok"}
+	req := pluginapi.ExecutorRequest{
+		AuthID:      "stream-ok-auth",
+		Model:       "glm-5.4",
+		StorageJSON: storage(c),
+		Payload:     []byte(`{"model":"glm-5.4","stream":true,"messages":[{"role":"user","content":"hi"}]}`),
+	}
+	res, err := executeStream(req, "cb-ok", "target-ok", &fakeSender{reply: func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		t.Fatal("paid stream should not call balance sender")
+		return pluginapi.HTTPResponse{}, nil
+	}})
+	if err != nil || res == nil {
+		t.Fatalf("executeStream failed on valid SSE: res=%#v err=%v", res, err)
+	}
+	select {
+	case closeErr := <-doneCh:
+		if closeErr != nil {
+			t.Fatalf("stream closed with error: %v", closeErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for SSE stream completion")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(emitted) != 2 || !bytes.Contains(emitted[0], []byte("message_start")) || !bytes.Contains(emitted[1], []byte("content_block_delta")) {
+		t.Fatalf("emitted = %q", emitted)
+	}
+}
+
+func TestStreamReplayPreservesClassifiedErrors(t *testing.T) {
+	cases := []struct {
+		name        string
+		replayCT    string
+		replayCode  int
+		replayBody  string
+		wantCode    string
+		wantStatus  int
+		wantBlocked bool
+	}{
+		{
+			name:        "replay 405+3012 risk control blocks account and surfaces 403",
+			replayCT:    "application/json",
+			replayCode:  405,
+			replayBody:  `{"code":3012}`,
+			wantCode:    "force_cooldown",
+			wantStatus:  403,
+			wantBlocked: true,
+		},
+		{
+			name:        "replay 405+3012 unsupported client surfaces request_scoped 502 without blocking",
+			replayCT:    "application/json",
+			replayCode:  405,
+			replayBody:  `{"code":3012,"msg":"This client is not supported."}`,
+			wantCode:    pluginabi.ErrorCodeRequestScoped,
+			wantStatus:  502,
+			wantBlocked: false,
+		},
+		{
+			name:        "replay 200 application/json empty envelope surfaces 502 empty_response",
+			replayCT:    "application/json",
+			replayCode:  200,
+			replayBody:  `{"code":0,"msg":"","logid":"replay-json"}`,
+			wantCode:    "empty_response",
+			wantStatus:  502,
+			wantBlocked: false,
+		},
+		{
+			name:        "replay 200 text/event-stream empty envelope stops replay and surfaces 502 empty_response",
+			replayCT:    "text/event-stream",
+			replayCode:  200,
+			replayBody:  `{"code":0,"msg":"","logid":"replay-sse"}`,
+			wantCode:    "empty_response",
+			wantStatus:  502,
+			wantBlocked: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			setAuthDir(dir)
+			oldWait := waitFunc
+			oldDo, oldRead, oldCloseSrc, oldEmit, oldCloseTgt, oldOpen := doHostStream, readStreamChunk, closeSourceStream, emitStreamChunk, closeTargetStream, openSourceStream
+			defer func() {
+				waitFunc = oldWait
+				doHostStream, readStreamChunk, closeSourceStream, emitStreamChunk, closeTargetStream, openSourceStream = oldDo, oldRead, oldCloseSrc, oldEmit, oldCloseTgt, oldOpen
+			}()
+			waitFunc = func(time.Duration) {}
+			openSourceStream = openUpstreamStream
+
+			reads := map[string][]hostReadResponse{
+				"first":  {{Done: true}},
+				"replay": {{Payload: []byte(tc.replayBody), Done: true}},
+			}
+			var replays int
+			var closeErr error
+			doHostStream = func(plan requestPlan, callbackID string) (hostStreamResponse, error) {
+				replays++
+				return hostStreamResponse{
+					StatusCode: tc.replayCode,
+					Headers:    http.Header{"Content-Type": {tc.replayCT}},
+					StreamID:   "replay",
+				}, nil
+			}
+			readStreamChunk = func(id string) (hostReadResponse, error) {
+				q := reads[id]
+				if len(q) == 0 {
+					t.Fatalf("unexpected read on %q", id)
+				}
+				reads[id] = q[1:]
+				return q[0], nil
+			}
+			closeSourceStream = func(string) {}
+			emitStreamChunk = func(_ string, payload []byte) error {
+				t.Fatalf("unexpected emit during classified replay error: %q", payload)
+				return nil
+			}
+			closeTargetStream = func(_ string, err error) {
+				closeErr = err
+			}
+
+			c := credential{Site: "bigmodel", Key: "fixture-key", Device: "fixture-device", UID: "replay-" + tc.name}
+			plan := requestPlan{
+				HTTP:       pluginapi.HTTPRequest{URL: "https://example.test/v1/messages"},
+				Credential: c,
+				AuthID:     "replay-auth-" + tc.name,
+			}
+			released := false
+			forwardStream("first", "target", plan, "cb", false, func() { released = true })
+			if !released {
+				t.Fatal("credential slot was not released")
+			}
+			if replays != 1 {
+				t.Fatalf("replays = %d, want 1", replays)
+			}
+			var perr *pluginabi.Error
+			if !errors.As(closeErr, &perr) || perr.Code != tc.wantCode || perr.HTTPStatus != tc.wantStatus {
+				t.Fatalf("closeErr = %#v, want code=%q status=%d", closeErr, tc.wantCode, tc.wantStatus)
+			}
+			blocked, err := blockedAccount(c, plan.AuthID)
+			if err != nil || blocked != tc.wantBlocked {
+				t.Fatalf("blocked = %v err = %v, want %v", blocked, err, tc.wantBlocked)
+			}
+		})
+	}
+}
+
+func TestPaidRouteModelNormalizationAndPassthrough(t *testing.T) {
+	setAuthDir(t.TempDir())
+	sender := &fakeSender{reply: func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		t.Fatalf("paid Coding Plan route must not make side-channel requests: %s", r.URL)
+		return pluginapi.HTTPResponse{}, nil
+	}}
+	for _, tc := range []struct {
+		name      string
+		site      string
+		reqModel  string
+		wantModel string
+		wantURL   string
+	}{
+		{"bigmodel lowercase official model canonicalized", "bigmodel", "glm-5.3-flash", "GLM-5.3-Flash", "https://open.bigmodel.cn/api/anthropic/v1/messages?beta=true"},
+		{"zai whitespace official model canonicalized", "zai", " glm-5.4 ", "GLM-5.4", "https://api.z.ai/api/anthropic/v1/messages?beta=true"},
+		{"zai turbo official model canonicalized", "zai", "glm-5-turbo", "GLM-5-Turbo", "https://api.z.ai/api/anthropic/v1/messages?beta=true"},
+		{"paid custom/future model passed through verbatim", "bigmodel", " glm-6-preview ", "glm-6-preview", "https://open.bigmodel.cn/api/anthropic/v1/messages?beta=true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := credential{Site: tc.site, Key: "paid.key", Device: "00000000-0000-4000-8000-000000000001", UID: "paid-user"}
+			payload := []byte(`{"model":"` + tc.reqModel + `","system":"keep my system prompt","messages":[{"role":"user","content":"hello"}],"max_tokens":64}`)
+			req := pluginapi.ExecutorRequest{
+				AuthID:      "paid-auth",
+				Model:       tc.reqModel,
+				Payload:     payload,
+				StorageJSON: storage(c),
+				Headers:     http.Header{"X-Session-Id": {"conv-1"}},
+				Query:       url.Values{"beta": {"true"}},
+			}
+			plan, err := prepareRequest(req, sender)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if plan.Gift {
+				t.Fatal("paid credential routed through gift path")
+			}
+			if plan.Model != tc.wantModel {
+				t.Fatalf("plan.Model = %q, want %q", plan.Model, tc.wantModel)
+			}
+			if plan.HTTP.URL != tc.wantURL {
+				t.Fatalf("URL = %q, want %q", plan.HTTP.URL, tc.wantURL)
+			}
+			if plan.HTTP.Headers.Get("x-api-key") != c.Key || plan.HTTP.Headers.Get("Authorization") != "Bearer "+c.Key {
+				t.Fatal("paid auth headers missing")
+			}
+			var body map[string]any
+			if err := json.Unmarshal(plan.HTTP.Body, &body); err != nil {
+				t.Fatal(err)
+			}
+			if body["model"] != tc.wantModel {
+				t.Fatalf("body.model = %v, want %q", body["model"], tc.wantModel)
+			}
+			if body["system"] != "keep my system prompt" {
+				t.Fatalf("paid system prompt was modified: %#v", body["system"])
+			}
+			msgs, _ := body["messages"].([]any)
+			if len(msgs) != 1 || asMap(msgs[0])["content"] != "hello" {
+				t.Fatalf("paid messages were modified: %#v", msgs)
+			}
+		})
 	}
 }
 

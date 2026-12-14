@@ -244,6 +244,21 @@ func errorCode(raw []byte) string {
 	return ""
 }
 
+func hasNonNullJSON(d map[string]json.RawMessage, key string) bool {
+	v, ok := d[key]
+	if !ok {
+		return false
+	}
+	trimmed := bytes.TrimSpace(v)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+func isUnsupportedClient(lower string) bool {
+	return strings.Contains(lower, "unsupported client") ||
+		strings.Contains(lower, "client is not supported") ||
+		strings.Contains(lower, "client not supported")
+}
+
 // emptyGatewayEnvelope reports a 2xx vendor wrapper (such as {"code":0,"msg":""})
 // that carries no Anthropic message payload. Legacy client versions hit this
 // silent short-circuit on ZCode's edge gateway instead of an HTTP error.
@@ -252,12 +267,10 @@ func emptyGatewayEnvelope(raw []byte, code string) bool {
 		return false
 	}
 	var d map[string]json.RawMessage
-	if json.Unmarshal(raw, &d) != nil {
+	if json.Unmarshal(raw, &d) != nil || d == nil {
 		return false
 	}
-	_, hasType := d["type"]
-	_, hasContent := d["content"]
-	return !hasType && !hasContent
+	return !hasNonNullJSON(d, "type") && !hasNonNullJSON(d, "content")
 }
 
 func classify(status int, headers http.Header, body []byte) disposition {
@@ -266,8 +279,17 @@ func classify(status int, headers http.Header, body []byte) disposition {
 	if strings.Contains(lower, "errors.aliyun.com") {
 		return disposition{Code: "request_scoped", Status: 400, Message: fmt.Sprintf("Aliyun WAF blocked the network/IP (upstream HTTP %d)", status)}
 	}
-	if status == 405 && code == "3012" && strings.Contains(lower, "unsupported client") {
-		return disposition{Code: "unsupported_client", Status: 400, Message: "ZCode rejected the client version or prompt signature (3012); check app_version"}
+	if status == 405 && code == "3012" && isUnsupportedClient(lower) {
+		// ErrorCodeRequestScoped tells CPA's conductor to skip credential cooldown
+		// and stop blind credential rotation (every ZCode credential shares the
+		// same app_version/prompt signature), while HTTP 502 avoids misleading
+		// callers into treating a plugin/upstream protocol mismatch as a 400
+		// client request syntax error.
+		return disposition{
+			Code:    pluginabi.ErrorCodeRequestScoped,
+			Status:  502,
+			Message: "ZCode rejected the client version or prompt signature (3012); check app_version",
+		}
 	}
 	if (status == 405 && code == "3012") || strings.Contains(lower, "unusual activity") {
 		return disposition{Code: "force_cooldown", Status: 403, Message: "ZCode account blocked by risk control (3012); contact ZCode support", Risk: true}
@@ -283,6 +305,9 @@ func classify(status int, headers http.Header, body []byte) disposition {
 	}
 	if status >= 400 {
 		return disposition{Code: "upstream_error", Status: status, Message: fmt.Sprintf("ZCode upstream failed (HTTP %d, code %s)", status, code)}
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		return disposition{Code: "empty_response", Status: 502, Message: "ZCode upstream returned an empty response body"}
 	}
 	if emptyGatewayEnvelope(body, code) {
 		return disposition{Code: "empty_response", Status: 502, Message: "ZCode upstream returned an empty response envelope"}
@@ -377,6 +402,11 @@ type hostReadResponse struct {
 	Done    bool   `json:"done"`
 }
 
+func startHostStream(plan requestPlan, callbackID string) (hostStreamResponse, error) {
+	var response hostStreamResponse
+	err := hostRPC("host.http.do_stream", map[string]any{"host_callback_id": callbackID, "request": plan.HTTP}, &response)
+	return response, err
+}
 func readHostStream(id string) (hostReadResponse, error) {
 	var r hostReadResponse
 	err := hostRPC("host.http.stream_read", map[string]any{"stream_id": id}, &r)
@@ -394,14 +424,24 @@ func closeHostStream(id string) {
 func emitStream(id string, payload []byte) error {
 	return hostRPC("host.stream.emit", map[string]any{"stream_id": id, "payload": payload}, nil)
 }
-func closeStream(id, message string) {
-	_ = hostRPC("host.stream.close", map[string]any{"stream_id": id, "error": message}, nil)
+func closeStream(id string, err error) {
+	payload := map[string]any{"stream_id": id, "error": ""}
+	if err != nil {
+		payload["error"] = err.Error()
+		var perr *pluginabi.Error
+		if errors.As(err, &perr) && perr != nil {
+			payload["error_detail"] = perr
+		}
+	}
+	_ = hostRPC("host.stream.close", payload, nil)
 }
-func readWholeStream(id string) ([]byte, error) {
-	defer closeHostStream(id)
-	var out []byte
+func isJSONContentType(headers http.Header) bool {
+	return headers != nil && strings.Contains(strings.ToLower(headers.Get("Content-Type")), "application/json")
+}
+func readStreamRemainder(id string, prefix []byte) ([]byte, error) {
+	out := append([]byte(nil), prefix...)
 	for {
-		r, e := readHostStream(id)
+		r, e := readStreamChunk(id)
 		if e != nil {
 			return nil, e
 		}
@@ -411,6 +451,32 @@ func readWholeStream(id string) ([]byte, error) {
 		}
 		if r.Done {
 			return out, nil
+		}
+	}
+}
+func readWholeStream(id string) ([]byte, error) {
+	defer closeSourceStream(id)
+	return readStreamRemainder(id, nil)
+}
+
+// peekStreamStart reads until the upstream yields non-whitespace bytes or ends,
+// so executeStream can classify mislabeled JSON envelopes or errors before
+// committing to SSE forwarding.
+func peekStreamStart(id string) ([]byte, bool, error) {
+	var buf []byte
+	for {
+		r, err := readStreamChunk(id)
+		if err != nil {
+			return buf, false, err
+		}
+		if len(r.Payload) > 0 {
+			buf = append(buf, r.Payload...)
+			if len(buf) > 4<<20 {
+				return nil, false, errors.New("upstream stream chunk too large")
+			}
+		}
+		if len(bytes.TrimSpace(buf)) > 0 || r.Done {
+			return buf, r.Done, nil
 		}
 	}
 }
@@ -443,24 +509,37 @@ var emptyStreamWaits = []time.Duration{300 * time.Millisecond, 900 * time.Millis
 // Streaming host seams. Tests replace them to exercise retry behaviour without a
 // plugin host; the defaults are the host RPCs used in production.
 var (
-	readStreamChunk  = readHostStream
-	emitStreamChunk  = emitStream
-	openSourceStream = openUpstreamStream
+	doHostStream      = startHostStream
+	readStreamChunk   = readHostStream
+	closeSourceStream = closeHostStream
+	emitStreamChunk   = emitStream
+	closeTargetStream = closeStream
+	openSourceStream  = openUpstreamStream
 )
 
 // openUpstreamStream replays the prepared request and returns the upstream
-// stream ID, rejecting a response that is not an SSE stream.
+// stream ID. Non-2xx or JSON responses are read and classified so real errors
+// (such as 405+3012 or a 200 empty gateway envelope) are preserved instead of
+// being swallowed as a generic empty-stream failure.
 func openUpstreamStream(plan requestPlan, callbackID string) (string, error) {
-	var response hostStreamResponse
-	if err := hostRPC("host.http.do_stream", map[string]any{"host_callback_id": callbackID, "request": plan.HTTP}, &response); err != nil {
-		return "", errors.New("upstream stream failed")
+	response, err := doHostStream(plan, callbackID)
+	if err != nil {
+		return "", pluginabi.NewError("transport_error", "ZCode upstream stream failed", 503)
 	}
 	if response.StreamID == "" {
-		return "", errors.New("upstream stream unavailable")
+		return "", pluginabi.NewError("transport_error", "ZCode upstream stream unavailable", 503)
 	}
-	if response.StatusCode >= 400 || strings.Contains(strings.ToLower(response.Headers.Get("Content-Type")), "application/json") {
-		closeHostStream(response.StreamID)
-		return "", errors.New("upstream stream rejected")
+	if response.StatusCode >= 400 || isJSONContentType(response.Headers) {
+		raw, readErr := readWholeStream(response.StreamID)
+		if readErr != nil {
+			return "", pluginabi.NewError("transport_error", "ZCode upstream stream failed", 503)
+		}
+		d := classify(response.StatusCode, response.Headers, raw)
+		recordRisk(plan, &d)
+		if d.Code != "" {
+			return "", decisionError(d)
+		}
+		return "", pluginabi.NewError("upstream_error", "ZCode upstream rejected stream replay", 502)
 	}
 	return response.StreamID, nil
 }
@@ -536,9 +615,13 @@ func restoreDataFrame(frame []byte) []byte {
 
 // pumpStream copies one upstream stream into the target and reports whether the
 // upstream ended cleanly. emitted tracks payloads the client already received so
-// a caller never replays a stream that produced output.
-func pumpStream(source, target string, renamed, dataOnly bool, emitted *bool) bool {
+// a caller never replays a stream that produced output. Before the first SSE
+// chunk is emitted, a leading JSON object (e.g. a mislabeled 200 empty gateway
+// envelope) is classified and returned as a terminal stream error.
+func pumpStream(source, target string, plan requestPlan, dataOnly bool, emitted *bool, initial []byte, initialDone bool) (bool, error) {
 	var held []byte
+	var pending []byte
+	checkedPrefix := *emitted
 	framer := streamFramer{dataOnly: dataOnly}
 	emit := func(frame []byte) bool {
 		if len(frame) == 0 {
@@ -550,58 +633,119 @@ func pumpStream(source, target string, renamed, dataOnly bool, emitted *bool) bo
 		*emitted = true
 		return true
 	}
-	for {
-		r, err := readStreamChunk(source)
-		if err != nil {
-			return false
+	processPayload := func(payload []byte) bool {
+		if len(payload) == 0 {
+			return true
 		}
 		if dataOnly {
-			for _, frame := range framer.next(r.Payload) {
-				if renamed {
+			for _, frame := range framer.next(payload) {
+				if plan.Renamed {
 					frame = restoreDataFrame(frame)
 				}
 				if !emit(frame) {
 					return false
 				}
 			}
-		} else if payload := r.Payload; len(payload) > 0 {
-			if renamed {
-				held = append(held, payload...)
-				if len(held) > 4<<20 {
-					return false
-				}
-				var ready []byte
-				for {
-					i := bytes.IndexByte(held, '\n')
-					if i < 0 {
-						break
-					}
-					ready = append(ready, restoreStreamLine(held[:i])...)
-					ready = append(ready, '\n')
-					held = held[i+1:]
-				}
-				payload = ready
-			}
-			if !emit(payload) {
+			return true
+		}
+		if plan.Renamed {
+			held = append(held, payload...)
+			if len(held) > 4<<20 {
 				return false
 			}
-		}
-		if r.Done {
-			if dataOnly {
-				for _, frame := range framer.flush() {
-					if renamed {
-						frame = restoreDataFrame(frame)
-					}
-					if !emit(frame) {
-						return false
-					}
+			var ready []byte
+			for {
+				i := bytes.IndexByte(held, '\n')
+				if i < 0 {
+					break
 				}
-			} else if len(held) > 0 {
-				if !emit(restoreStreamLine(held)) {
+				ready = append(ready, restoreStreamLine(held[:i])...)
+				ready = append(ready, '\n')
+				held = held[i+1:]
+			}
+			payload = ready
+		}
+		return emit(payload)
+	}
+	flushRemaining := func() bool {
+		if dataOnly {
+			for _, frame := range framer.flush() {
+				if plan.Renamed {
+					frame = restoreDataFrame(frame)
+				}
+				if !emit(frame) {
 					return false
 				}
 			}
 			return true
+		}
+		if len(held) > 0 {
+			return emit(restoreStreamLine(held))
+		}
+		return true
+	}
+	useInitial := len(initial) > 0 || initialDone
+	for {
+		var r hostReadResponse
+		if useInitial {
+			r = hostReadResponse{Payload: initial, Done: initialDone}
+			useInitial = false
+		} else {
+			if source == "" {
+				return true, nil
+			}
+			var err error
+			r, err = readStreamChunk(source)
+			if err != nil {
+				return false, nil
+			}
+		}
+		payload := r.Payload
+		if !checkedPrefix {
+			if len(payload) > 0 {
+				pending = append(pending, payload...)
+				if len(pending) > 4<<20 {
+					return false, nil
+				}
+			}
+			trimmed := bytes.TrimSpace(pending)
+			if len(trimmed) == 0 {
+				if r.Done {
+					return true, nil
+				}
+				continue
+			}
+			if trimmed[0] == '{' {
+				raw := pending
+				if !r.Done && source != "" {
+					var err error
+					raw, err = readStreamRemainder(source, raw)
+					if err != nil {
+						return false, nil
+					}
+				}
+				d := classify(http.StatusOK, nil, raw)
+				recordRisk(plan, &d)
+				if d.Code != "" {
+					return false, decisionError(d)
+				}
+				if !processPayload(raw) || !flushRemaining() {
+					return false, nil
+				}
+				return true, nil
+			}
+			checkedPrefix = true
+			payload = pending
+			pending = nil
+		}
+		if !processPayload(payload) {
+			return false, nil
+		}
+		if r.Done {
+			if !flushRemaining() {
+				return false, nil
+			}
+			return true, nil
 		}
 	}
 }
@@ -611,23 +755,34 @@ func pumpStream(source, target string, renamed, dataOnly bool, emitted *bool) bo
 // breaks before that point is replayed with the identical request bytes; once
 // payload reached the client a failure is terminal.
 func forwardStream(source, target string, plan requestPlan, callbackID string, dataOnly bool, release func()) {
+	forwardStreamWithInitial(source, target, plan, callbackID, dataOnly, release, nil, false)
+}
+
+func forwardStreamWithInitial(source, target string, plan requestPlan, callbackID string, dataOnly bool, release func(), initial []byte, initialDone bool) {
 	defer release()
 	emitted := false
 	for attempt := 0; ; attempt++ {
-		finished := pumpStream(source, target, plan.Renamed, dataOnly, &emitted)
-		closeHostStream(source)
+		finished, streamErr := pumpStream(source, target, plan, dataOnly, &emitted, initial, initialDone)
+		initial, initialDone = nil, false
+		if source != "" {
+			closeSourceStream(source)
+		}
+		if streamErr != nil {
+			closeTargetStream(target, streamErr)
+			return
+		}
 		if finished && emitted {
-			closeStream(target, "")
+			closeTargetStream(target, nil)
 			return
 		}
 		if emitted || attempt >= len(emptyStreamWaits) {
-			closeStream(target, "upstream stream closed before first payload")
+			closeTargetStream(target, errors.New("upstream stream closed before first payload"))
 			return
 		}
 		waitFunc(emptyStreamWaits[attempt])
 		next, err := openSourceStream(plan, callbackID)
 		if err != nil {
-			closeStream(target, "upstream stream closed before first payload")
+			closeTargetStream(target, err)
 			return
 		}
 		source = next
@@ -665,8 +820,7 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 		return nil, err
 	}
 	for attempt := 0; ; attempt++ {
-		var response hostStreamResponse
-		err = hostRPC("host.http.do_stream", map[string]any{"host_callback_id": callbackID, "request": plan.HTTP}, &response)
+		response, err := doHostStream(plan, callbackID)
 		if err != nil {
 			release()
 			return nil, pluginabi.NewError("transport_error", "ZCode upstream stream failed", 503)
@@ -675,12 +829,42 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 			release()
 			return nil, pluginabi.NewError("transport_error", "ZCode upstream stream unavailable", 503)
 		}
-		if response.StatusCode >= 400 || strings.Contains(strings.ToLower(response.Headers.Get("Content-Type")), "application/json") {
-			raw, e := readWholeStream(response.StreamID)
+		var raw []byte
+		var first []byte
+		var done bool
+		isNonStream := response.StatusCode >= 400 || isJSONContentType(response.Headers)
+		if isNonStream {
+			var e error
+			raw, e = readWholeStream(response.StreamID)
 			if e != nil {
 				release()
 				return nil, pluginabi.NewError("transport_error", "ZCode upstream stream failed", 503)
 			}
+		} else {
+			var peekErr error
+			first, done, peekErr = peekStreamStart(response.StreamID)
+			if peekErr != nil {
+				closeSourceStream(response.StreamID)
+				release()
+				return nil, pluginabi.NewError("transport_error", "ZCode upstream stream failed", 503)
+			}
+			if trimmed := bytes.TrimSpace(first); len(trimmed) > 0 && trimmed[0] == '{' {
+				isNonStream = true
+				raw = first
+				if !done {
+					var e error
+					raw, e = readStreamRemainder(response.StreamID, first)
+					closeSourceStream(response.StreamID)
+					if e != nil {
+						release()
+						return nil, pluginabi.NewError("transport_error", "ZCode upstream stream failed", 503)
+					}
+				} else {
+					closeSourceStream(response.StreamID)
+				}
+			}
+		}
+		if isNonStream {
 			d := classify(response.StatusCode, response.Headers, raw)
 			recordRisk(plan, &d)
 			if d.Retry && attempt < len(waits) {
@@ -701,7 +885,11 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 			release()
 			return map[string]any{"headers": response.Headers, "chunks": []pluginapi.ExecutorStreamChunk{{Payload: raw}}}, nil
 		}
-		go forwardStream(response.StreamID, streamID, plan, callbackID, dataFramedChunks(req), release)
+		if done {
+			closeSourceStream(response.StreamID)
+			response.StreamID = ""
+		}
+		go forwardStreamWithInitial(response.StreamID, streamID, plan, callbackID, dataFramedChunks(req), release, first, done)
 		return map[string]any{"headers": response.Headers}, nil
 	}
 }
