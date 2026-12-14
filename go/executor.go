@@ -245,13 +245,13 @@ func errorCode(raw []byte) string {
 	return ""
 }
 
-func hasNonEmptyJSONString(d map[string]json.RawMessage, key string) bool {
+func hasJSONStringEqual(d map[string]json.RawMessage, key, want string) bool {
 	v, ok := d[key]
 	if !ok {
 		return false
 	}
 	var s string
-	return json.Unmarshal(v, &s) == nil && strings.TrimSpace(s) != ""
+	return json.Unmarshal(v, &s) == nil && s == want
 }
 
 func hasJSONArray(d map[string]json.RawMessage, key string) bool {
@@ -276,8 +276,8 @@ func isUnsupportedClient(lower string) bool {
 // emptyGatewayEnvelope reports a 2xx vendor wrapper (such as {"code":0,"msg":""})
 // that carries no Anthropic message payload. Legacy client versions hit this
 // silent short-circuit on ZCode's edge gateway instead of an HTTP error.
-// A valid Anthropic Messages object has a non-empty string "type" (e.g. "message")
-// or an array "content" (including a valid empty array []).
+// A valid Anthropic Messages object with code:0 must carry both type:"message"
+// and an array "content" (allowing a valid empty array []).
 func emptyGatewayEnvelope(raw []byte, code string) bool {
 	if code != "0" {
 		return false
@@ -286,7 +286,7 @@ func emptyGatewayEnvelope(raw []byte, code string) bool {
 	if json.Unmarshal(raw, &d) != nil || d == nil {
 		return false
 	}
-	return !hasNonEmptyJSONString(d, "type") && !hasJSONArray(d, "content")
+	return !(hasJSONStringEqual(d, "type", "message") && hasJSONArray(d, "content"))
 }
 
 func classify(status int, headers http.Header, body []byte) disposition {
