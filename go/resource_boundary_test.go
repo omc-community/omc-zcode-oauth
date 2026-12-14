@@ -16,7 +16,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
-func TestPublicResourceRegistrationIsStaticOnly(t *testing.T) {
+func TestPublicResourceRegistrationIsStaticAndResetRouteIsAuthenticated(t *testing.T) {
 	value, err := handleMethod("management.register", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -36,8 +36,11 @@ func TestPublicResourceRegistrationIsStaticOnly(t *testing.T) {
 			t.Error("static resources must not add a menu")
 		}
 	}
-	if !reflect.DeepEqual(paths, []string{"/zai.png", "/bigmodel.png", "/omc.json"}) || len(registration.Routes) != 0 {
-		t.Fatalf("public resource registration is not static-only: paths=%v routes=%v", paths, registration.Routes)
+	if !reflect.DeepEqual(paths, []string{"/zai.png", "/bigmodel.png", "/omc.json"}) {
+		t.Fatalf("public resource registration is not the three static assets: paths=%v", paths)
+	}
+	if len(registration.Routes) != 1 || registration.Routes[0].Method != http.MethodPost || registration.Routes[0].Path != "/zcode/reset" {
+		t.Fatalf("authenticated management routes unexpected: routes=%+v", registration.Routes)
 	}
 }
 

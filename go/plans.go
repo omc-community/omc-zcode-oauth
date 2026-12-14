@@ -201,7 +201,26 @@ func teamHeaders(c credential, org, project string) http.Header {
 	lang := getConfig().TeamLanguage
 	return http.Header{"Bigmodel-Organization": {org}, "Bigmodel-Project": {project}, "Set-Language": {lang}, "Accept-Language": {"en-US,en"}}
 }
-func apiKeyFor(sender httpSender, c credential, auth, org, project string, team bool) (string, error) {
+
+type resolvedKey struct {
+	Key        string
+	Business   string
+	KeyID      string
+	KeyOrg     string
+	KeyProject string
+	KeyExpires int64
+}
+
+func (k resolvedKey) applyTo(c *credential) {
+	c.Key = k.Key
+	c.Business = k.Business
+	c.KeyID = k.KeyID
+	c.KeyOrg = k.KeyOrg
+	c.KeyProject = k.KeyProject
+	c.KeyExpires = k.KeyExpires
+}
+
+func apiKeyFor(sender httpSender, c credential, auth, org, project string, team bool) (resolvedKey, error) {
 	endpoint := c.root() + "/api/biz/v1/organization/" + url.PathEscape(org) + "/projects/" + url.PathEscape(project) + "/api_keys"
 	h := http.Header(nil)
 	name := "zcode-api-key"
@@ -211,7 +230,7 @@ func apiKeyFor(sender httpSender, c credential, auth, org, project string, team 
 	}
 	b, err := apiCall(sender, "GET", endpoint, auth, "", h, nil)
 	if err != nil {
-		return "", err
+		return resolvedKey{}, fmt.Errorf("list project keys: %w", err)
 	}
 	var keys []struct {
 		Name   string     `json:"name"`
@@ -219,7 +238,7 @@ func apiKeyFor(sender httpSender, c credential, auth, org, project string, team 
 		Type   flexString `json:"keyType"`
 	}
 	if json.Unmarshal(b, &keys) != nil {
-		return "", errors.New("invalid project key list")
+		return resolvedKey{}, errors.New("invalid project key list")
 	}
 	id := ""
 	for _, k := range keys {
@@ -228,33 +247,50 @@ func apiKeyFor(sender httpSender, c credential, auth, org, project string, team 
 		}
 	}
 	if id == "" {
-		body := map[string]any{"name": name}
+		body := map[string]any{"name": name, "usageScene": 1}
 		if team {
 			body["keyType"] = 2
 		}
 		b, err = apiCall(sender, "POST", endpoint, auth, "", h, body)
 		if err != nil {
-			return "", err
+			return resolvedKey{}, err
 		}
 		var out struct {
 			APIKey flexString `json:"apiKey"`
 		}
 		if json.Unmarshal(b, &out) != nil || out.APIKey == "" {
-			return "", errors.New("API key response has no identifier")
+			return resolvedKey{}, errors.New("API key response has no identifier")
 		}
 		id = string(out.APIKey)
 	}
 	b, err = apiCall(sender, "GET", endpoint+"/copy/"+url.PathEscape(id), auth, "", h, nil)
 	if err != nil {
-		return "", err
+		var upstream *apiError
+		if errors.As(err, &upstream) && upstream.Status == 403 {
+			probe := c
+			probe.Business, probe.KeyID, probe.KeyOrg, probe.KeyProject = auth, id, org, project
+			token, expires, _, tokenErr := issueProjectToken(sender, probe, h)
+			if tokenErr != nil {
+				return resolvedKey{}, fmt.Errorf("copy project key: %v; issue project access token: %w", err, tokenErr)
+			}
+			return resolvedKey{
+				Key:        token,
+				Business:   auth,
+				KeyID:      id,
+				KeyOrg:     org,
+				KeyProject: project,
+				KeyExpires: expires,
+			}, nil
+		}
+		return resolvedKey{}, fmt.Errorf("copy project key: %w", err)
 	}
 	var copy struct {
 		Secret string `json:"secretKey"`
 	}
 	if json.Unmarshal(b, &copy) != nil || copy.Secret == "" {
-		return "", errors.New("API key response has no secret")
+		return resolvedKey{}, errors.New("API key response has no secret")
 	}
-	return id + "." + copy.Secret, nil
+	return resolvedKey{Key: id + "." + copy.Secret}, nil
 }
 func findPersonal(info customer) (string, string) {
 	var org, project string
@@ -309,11 +345,11 @@ func signTeam(sender httpSender, c credential, biz string, info customer) (crede
 			status := strings.ToUpper(d.Status)
 			grant := strings.ToUpper(d.Grant)
 			if (d.Has == nil || *d.Has) && status == "EFFECTIVE" && grant == "VALID" {
-				key, err := apiKeyFor(sender, c, biz, org, proj, true)
+				resolved, err := apiKeyFor(sender, c, biz, org, proj, true)
 				if err != nil {
 					return c, "", errors.New("the team's GLM Coding Plan: API key unavailable")
 				}
-				c.Key = key
+				resolved.applyTo(&c)
 				c.Org = org
 				c.Project = proj
 				c.Plan = d.Product
@@ -372,9 +408,13 @@ func chooseCredential(sender httpSender, site, mode, siteToken, jwt, device, uid
 			if mode != "team" {
 				org, project := findPersonal(info)
 				if org != "" {
-					key, e := apiKeyFor(sender, c, biz, org, project, false)
+					resolved, e := apiKeyFor(sender, c, biz, org, project, false)
 					if e == nil {
-						subsRaw, e := apiCall(sender, "GET", c.root()+"/api/biz/subscription/list", key, "", nil, nil)
+						subscriptionAuth := resolved.Key
+						if resolved.KeyID != "" {
+							subscriptionAuth = strings.TrimPrefix(resolved.Business, "Bearer ")
+						}
+						subsRaw, e := apiCall(sender, "GET", c.root()+"/api/biz/subscription/list", subscriptionAuth, "", nil, nil)
 						if e == nil {
 							var subs []subscription
 							if json.Unmarshal(subsRaw, &subs) != nil {
@@ -382,7 +422,7 @@ func chooseCredential(sender httpSender, site, mode, siteToken, jwt, device, uid
 							}
 							for _, sub := range subs {
 								if strings.EqualFold(sub.Status, "VALID") {
-									c.Key = key
+									resolved.applyTo(&c)
 									c.Plan = sub.Product
 									return c, nil
 								}

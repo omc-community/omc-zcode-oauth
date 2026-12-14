@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
@@ -9,6 +10,10 @@ import (
 )
 
 var pluginVersion = "0.2.5"
+
+var makeSender = func(callbackID string) httpSender {
+	return cpaSender{callbackID: callbackID}
+}
 
 type rpcAuthStart struct {
 	pluginapi.AuthLoginStartRequest
@@ -24,6 +29,10 @@ type rpcModel struct {
 }
 type rpcQuota struct {
 	pluginapi.QuotaFetchRequest
+	CallbackID string `json:"host_callback_id"`
+}
+type rpcReset struct {
+	pluginapi.QuotaResetRequest
 	CallbackID string `json:"host_callback_id"`
 }
 type rpcManagement struct {
@@ -115,15 +124,33 @@ func handleMethod(method string, raw []byte) (any, error) {
 	case "auth.refresh":
 		return nil, pluginabi.NewError("reauth_required", "ZCode sessions cannot be refreshed; sign in again", 400)
 	case "management.register":
-		return map[string]any{"resources": []map[string]any{
-			{"path": "/zai.png", "menu": "", "description": "Z.AI sign-in logo."},
-			{"path": "/bigmodel.png", "menu": "", "description": "BigModel sign-in logo."},
-			{"path": "/omc.json", "menu": "", "description": "Public, optional OMC plugin declaration."},
-		}}, nil
+		return map[string]any{
+			"routes": []map[string]any{{"method": "POST", "path": "/zcode/reset"}},
+			"resources": []map[string]any{
+				{"path": "/zai.png", "menu": "", "description": "Z.AI sign-in logo."},
+				{"path": "/bigmodel.png", "menu": "", "description": "BigModel sign-in logo."},
+				{"path": "/omc.json", "menu": "", "description": "Public, optional OMC plugin declaration."},
+			},
+		}, nil
 	case "management.handle":
 		var r rpcManagement
 		if err := unmarshal(raw, &r); err != nil {
 			return nil, err
+		}
+		if r.Path == "/v0/management/zcode/reset" || r.Path == "/zcode/reset" {
+			return handleResetSelection(
+				r.ManagementRequest,
+				makeSender(r.CallbackID),
+				func(index string) ([]byte, error) {
+					var cred pluginapi.HostAuthGetResponse
+					err := hostRPC(pluginabi.MethodHostAuthGet, map[string]any{"auth_index": index, "host_callback_id": r.CallbackID}, &cred)
+					return cred.JSON, err
+				},
+				func(index string) error {
+					var cleared pluginapi.HostRoutingResetCooldownResponse
+					return hostRPC(pluginabi.MethodHostRoutingResetCooldown, pluginapi.HostRoutingResetCooldownRequest{AuthIndex: index}, &cleared)
+				},
+			)
 		}
 		return handleManagementResource(r.ManagementRequest)
 	case "model.static":
@@ -143,21 +170,26 @@ func handleMethod(method string, raw []byte) (any, error) {
 			return nil, err
 		}
 		setAuthDir(r.Host.AuthDir)
-		return quotaFetch(r.QuotaFetchRequest, cpaSender{})
+		return quotaFetch(r.QuotaFetchRequest, makeSender(r.CallbackID))
 	case "quota.reset":
-		return quotaReset(), nil
+		var r rpcReset
+		if err := unmarshal(raw, &r); err != nil {
+			return nil, err
+		}
+		setAuthDir(r.Host.AuthDir)
+		return quotaResetRPC(r.QuotaResetRequest, makeSender(r.CallbackID))
 	case "executor.execute":
 		var r rpcExecution
 		if err := unmarshal(raw, &r); err != nil {
 			return nil, err
 		}
-		return execute(r.ExecutorRequest, cpaSender{callbackID: r.CallbackID})
+		return execute(r.ExecutorRequest, makeSender(r.CallbackID))
 	case "executor.execute_stream":
 		var r rpcExecution
 		if err := unmarshal(raw, &r); err != nil {
 			return nil, err
 		}
-		return executeStream(r.ExecutorRequest, r.CallbackID, r.StreamID, cpaSender{callbackID: r.CallbackID})
+		return executeStream(r.ExecutorRequest, r.CallbackID, r.StreamID, makeSender(r.CallbackID))
 	case "executor.count_tokens":
 		return nil, pluginabi.NewError("not_supported", "ZCode does not provide a verified token-count endpoint", http.StatusNotImplemented)
 	case "executor.http_request":
@@ -165,4 +197,23 @@ func handleMethod(method string, raw []byte) (any, error) {
 	default:
 		return nil, pluginabi.NewError("unknown_method", "unknown plugin method", http.StatusNotImplemented)
 	}
+}
+
+// callPluginEnvelope executes one plugin RPC and maps errors across the C ABI
+// boundary: only *pluginabi.Error preserves its code, message and HTTP status,
+// while any unmapped Go error falls back to a generic 500 plugin_error.
+func callPluginEnvelope(method string, input []byte) pluginabi.Envelope {
+	result, err := handleMethod(method, input)
+	if err != nil {
+		var p *pluginabi.Error
+		if !errors.As(err, &p) {
+			p = pluginabi.NewError("plugin_error", "plugin operation failed", http.StatusInternalServerError)
+		}
+		return pluginabi.Envelope{OK: false, Error: p}
+	}
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return pluginabi.Envelope{OK: false, Error: pluginabi.NewError("serialization_error", "could not encode result", http.StatusInternalServerError)}
+	}
+	return pluginabi.Envelope{OK: true, Result: raw}
 }

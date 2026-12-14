@@ -51,7 +51,7 @@ func TestOMCDescriptorMatchesBuildMetadata(t *testing.T) {
 	}
 }
 
-func TestOMCResourceRegistrationIsStaticOnly(t *testing.T) {
+func TestManagementRegistrationPublicResourcesAndAuthResetRoute(t *testing.T) {
 	value, err := handleMethod("management.register", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -64,14 +64,17 @@ func TestOMCResourceRegistrationIsStaticOnly(t *testing.T) {
 	if err := json.Unmarshal(raw, &registration); err != nil {
 		t.Fatal(err)
 	}
-	if len(registration.Routes) != 0 || len(registration.Resources) != 3 {
-		t.Fatal("expected two static logos and one optional declaration")
+	if len(registration.Resources) != 3 {
+		t.Fatalf("expected exactly three static public resources, got %d", len(registration.Resources))
 	}
 	want := []string{"/zai.png", "/bigmodel.png", "/omc.json"}
 	for i, route := range registration.Resources {
 		if route.Path != want[i] || route.Menu != "" {
 			t.Errorf("resource %d path=%q menu=%q, want %q with no menu", i, route.Path, route.Menu, want[i])
 		}
+	}
+	if len(registration.Routes) != 1 || registration.Routes[0].Method != http.MethodPost || registration.Routes[0].Path != "/zcode/reset" {
+		t.Fatalf("expected single authenticated management route POST /zcode/reset, got %+v", registration.Routes)
 	}
 }
 

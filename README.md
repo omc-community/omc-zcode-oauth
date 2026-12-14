@@ -85,11 +85,16 @@ local callback listener, or manual callback URL submission is required.
 ## Features
 
 - Z.ai and BigModel OAuth through native authenticated login, defaulting to Z.AI.
-- Personal Coding Plan, team-seat and gift-only credentials.
+- Personal Coding Plan, team-seat and gift-only credentials, including automatic
+  short-lived project access token fallback when copying a project secret key is
+  forbidden (HTTP 403).
 - Model discovery from ZCode's client catalogue.
 - Gift-only credentials route ordinary vendor model names through the gift service.
-- Streaming and non-streaming Anthropic Messages requests.
-- Normalized subscription, 5-hour, weekly, MCP and gift-bucket quota.
+- Streaming and non-streaming Anthropic Messages requests with downstream
+  WebSocket transport header isolation.
+- Normalized subscription, 5-hour, weekly (`TOKENS_LIMIT` and `CREDIT_LIMIT`),
+  MCP and gift-bucket quota.
+- Manual 5-hour or weekly reset-card redemption for personal Coding Plans.
 - Per-credential concurrency control.
 - Bounded retry for ZCode concurrency errors and fail-closed handling for risk
   controls. A quota or concurrency refusal also states how long it still runs when
