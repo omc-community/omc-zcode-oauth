@@ -163,10 +163,7 @@ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPl
 		return plan, pluginabi.NewError("invalid_request", "invalid Anthropic Messages request", 400)
 	}
 	target := c.base() + "/v1/messages"
-	headers := req.Headers.Clone()
-	if headers == nil {
-		headers = http.Header{}
-	}
+	headers := upstreamMessageHeaders(req.Headers)
 	profile := (*pluginapi.HTTPWireProfile)(nil)
 	if gift {
 		target = zcodeRoot + "/api/v1/zcode-plan/anthropic/v1/messages"
@@ -191,6 +188,45 @@ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPl
 		headers.Set("Content-Type", "application/json")
 	}
 	return requestPlan{HTTP: pluginapi.HTTPRequest{Method: "POST", URL: target, Headers: headers, Body: body, WireProfile: profile}, Gift: gift, Model: model, Renamed: renamed, Credential: c, AuthID: req.AuthID}, nil
+}
+
+// upstreamMessageHeaders separates the downstream transport from the upstream
+// Messages request. In particular, a Responses WebSocket handshake must never
+// turn an ordinary upstream HTTP POST into an upgrade request.
+func upstreamMessageHeaders(source http.Header) http.Header {
+	headers := source.Clone()
+	if headers == nil {
+		return http.Header{}
+	}
+	nominated := make(map[string]struct{})
+	for k, vals := range source {
+		if !strings.EqualFold(k, "connection") {
+			continue
+		}
+		for _, value := range vals {
+			for _, name := range strings.Split(value, ",") {
+				if trimmed := strings.ToLower(strings.TrimSpace(name)); trimmed != "" {
+					nominated[trimmed] = struct{}{}
+				}
+			}
+		}
+	}
+	for name := range headers {
+		lower := strings.ToLower(name)
+		if _, ok := nominated[lower]; ok {
+			delete(headers, name)
+			continue
+		}
+		switch lower {
+		case "connection", "upgrade", "keep-alive", "proxy-connection", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "content-length", "host":
+			delete(headers, name)
+		default:
+			if strings.HasPrefix(lower, "sec-websocket-") {
+				delete(headers, name)
+			}
+		}
+	}
+	return headers
 }
 
 type disposition struct {
