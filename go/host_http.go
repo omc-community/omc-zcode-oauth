@@ -39,7 +39,16 @@ func (e *apiError) Error() string {
 	}
 	return fmt.Sprintf("upstream error HTTP %d code %s", e.Status, e.Code)
 }
-func apiCall(sender httpSender, method, target, auth, device string, extra http.Header, body any) (json.RawMessage, error) {
+
+type apiEnvelope struct {
+	Success *bool           `json:"success"`
+	Code    json.RawMessage `json:"code"`
+	Msg     string          `json:"msg"`
+	Data    json.RawMessage `json:"data"`
+}
+
+func apiCallEnvelope(sender httpSender, method, target, auth, device string, extra http.Header, body any) (apiEnvelope, string, error) {
+	var env apiEnvelope
 	h := http.Header{"Content-Type": {"application/json"}, "Accept": {"application/json"}, "User-Agent": {"ZCode/" + getConfig().AppVersion}}
 	if auth != "" {
 		h.Set("Authorization", auth)
@@ -55,21 +64,15 @@ func apiCall(sender httpSender, method, target, auth, device string, extra http.
 		var err error
 		b, err = json.Marshal(body)
 		if err != nil {
-			return nil, fmt.Errorf("invalid request")
+			return env, "", fmt.Errorf("invalid request")
 		}
 	}
 	resp, err := sender.Do(pluginapi.HTTPRequest{Method: method, URL: target, Headers: h, Body: b})
 	if err != nil {
-		return nil, err
-	}
-	var env struct {
-		Success *bool           `json:"success"`
-		Code    json.RawMessage `json:"code"`
-		Msg     string          `json:"msg"`
-		Data    json.RawMessage `json:"data"`
+		return env, "", err
 	}
 	if json.Unmarshal(resp.Body, &env) != nil {
-		return nil, &apiError{Status: resp.StatusCode, Message: "non-JSON upstream response"}
+		return env, "", &apiError{Status: resp.StatusCode, Message: "non-JSON upstream response"}
 	}
 	var code string
 	if len(env.Code) > 0 {
@@ -78,7 +81,15 @@ func apiCall(sender httpSender, method, target, auth, device string, extra http.
 		}
 	}
 	if (env.Success != nil && !*env.Success) || resp.StatusCode < 200 || resp.StatusCode >= 300 || (code != "" && code != "0" && code != "200") {
-		return nil, &apiError{Status: resp.StatusCode, Code: code, Message: env.Msg}
+		return env, code, &apiError{Status: resp.StatusCode, Code: code, Message: env.Msg}
+	}
+	return env, code, nil
+}
+
+func apiCall(sender httpSender, method, target, auth, device string, extra http.Header, body any) (json.RawMessage, error) {
+	env, _, err := apiCallEnvelope(sender, method, target, auth, device, extra, body)
+	if err != nil {
+		return nil, err
 	}
 	return env.Data, nil
 }

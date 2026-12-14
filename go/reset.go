@@ -85,12 +85,15 @@ func resetErrorStatus(err error) int {
 	return http.StatusBadGateway
 }
 
-// quotaResetRPC adapts quotaReset for the CPA quota.reset C ABI boundary:
-// business refusals return QuotaResetResponse{Success: false, Message: ...}
-// so CPA surfaces the exact reason to callers, while upstream transport/protocol
-// failures return *pluginabi.Error so main.go preserves the status and message.
+// quotaResetRPC adapts generic CPA quota.reset calls for the C ABI boundary.
+// Generic CPA endpoints pass persisted credential metadata in req.Metadata (not
+// request-scoped parameters), so this entry point always uses exhausted-window
+// auto-selection (explicitKind == "") and never reads req.Metadata["reset_type"].
+// Business refusals return QuotaResetResponse{Success: false, Message: ...} so
+// CPA surfaces the exact reason, while upstream transport/protocol failures
+// return *pluginabi.Error so main.go preserves the status and message.
 func quotaResetRPC(req pluginapi.QuotaResetRequest, sender httpSender) (pluginapi.QuotaResetResponse, error) {
-	resp, err := quotaReset(req, sender)
+	resp, err := quotaResetWithKind(req, "", sender)
 	if err == nil {
 		return resp, nil
 	}
@@ -171,11 +174,41 @@ func resetSuccessMessage(kind string) string {
 	return strings.ReplaceAll(kind, "_", " ") + " quota reset"
 }
 
+func requireZCodeCredentialType(raw []byte) error {
+	var header struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(raw, &header) != nil || header.Type != credentialProvider {
+		return newResetRejection(http.StatusUnprocessableEntity, "invalid_auth", "credential is not a zcode credential")
+	}
+	return nil
+}
+
+func legacyResetConfirmed(env apiEnvelope, code string) bool {
+	if env.Success != nil {
+		return *env.Success
+	}
+	var data struct {
+		Success *bool `json:"success"`
+	}
+	if len(env.Data) > 0 && json.Unmarshal(env.Data, &data) == nil && data.Success != nil {
+		return *data.Success
+	}
+	return code == "0" || code == "200"
+}
+
 // A manual reset consumes one card. Serialize quota checks and redemption per
 // credential so concurrent calls on the same account cannot double-spend while
 // unrelated accounts proceed in parallel. Retries of the same selected card
 // reuse a stable RFC 4122 UUID v4 idempotency key.
 func quotaReset(req pluginapi.QuotaResetRequest, sender httpSender) (pluginapi.QuotaResetResponse, error) {
+	return quotaResetWithKind(req, "", sender)
+}
+
+func quotaResetWithKind(req pluginapi.QuotaResetRequest, explicitKind string, sender httpSender) (pluginapi.QuotaResetResponse, error) {
+	if err := requireZCodeCredentialType(req.StorageJSON); err != nil {
+		return pluginapi.QuotaResetResponse{}, err
+	}
 	c, err := readCredential(req.StorageJSON)
 	if err != nil {
 		return pluginapi.QuotaResetResponse{}, newResetRejection(http.StatusUnprocessableEntity, "invalid_auth", "invalid ZCode credential")
@@ -186,7 +219,7 @@ func quotaReset(req pluginapi.QuotaResetRequest, sender httpSender) (pluginapi.Q
 	if c.KeyID != "" && (c.Business == "" || c.JWT == "") {
 		return pluginapi.QuotaResetResponse{}, newResetRejection(http.StatusUnprocessableEntity, "invalid_auth", "ZCode account session required; sign in again")
 	}
-	kind, _ := req.Metadata["reset_type"].(string)
+	kind := explicitKind
 	if kind != "" && kind != "FIVE_HOUR" && kind != "WEEK" {
 		return pluginapi.QuotaResetResponse{}, newResetRejection(http.StatusBadRequest, "invalid_request", "invalid reset type; choose FIVE_HOUR or WEEK")
 	}
@@ -276,11 +309,14 @@ func quotaReset(req pluginapi.QuotaResetRequest, sender httpSender) (pluginapi.Q
 	if grant == "" {
 		grant = "GLOBAL"
 	}
-	_, err = apiCall(sender, "POST", root+"/api/biz/customer-package-reset/use", c.Key, "", nil, map[string]any{
+	env, code, err := apiCallEnvelope(sender, "POST", root+"/api/biz/customer-package-reset/use", c.Key, "", nil, map[string]any{
 		"targetType": "PERSONAL", "resetType": kind, "recordId": chosen.ID, "grantType": grant, "requestId": requestID,
 	})
 	if err != nil {
 		return pluginapi.QuotaResetResponse{}, newResetUpstreamError(http.StatusBadGateway, "upstream_error", fmt.Sprintf("redeem reset card: %v; refresh quota before retrying", err))
+	}
+	if !legacyResetConfirmed(env, code) {
+		return pluginapi.QuotaResetResponse{}, newResetUpstreamError(http.StatusBadGateway, "upstream_error", "reset card redemption was not confirmed; refresh quota before retrying")
 	}
 	return pluginapi.QuotaResetResponse{Success: true, Message: resetSuccessMessage(kind)}, nil
 }

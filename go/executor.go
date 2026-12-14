@@ -123,6 +123,7 @@ type requestPlan struct {
 	Model      string
 	Renamed    bool
 	Credential credential
+	Token      string
 	AuthID     string
 }
 
@@ -169,6 +170,7 @@ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPl
 	target := c.base() + "/v1/messages"
 	headers := upstreamMessageHeaders(req.Headers)
 	profile := (*pluginapi.HTTPWireProfile)(nil)
+	token := ""
 	if gift {
 		target = zcodeRoot + "/api/v1/zcode-plan/anthropic/v1/messages"
 		headers, err = giftHeaders(c.JWT, sid)
@@ -180,6 +182,7 @@ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPl
 		if c.Key == "" {
 			return plan, pluginabi.NewError("invalid_auth", "Coding Plan key unavailable", 401)
 		}
+		token = c.Key
 		if len(req.Query) > 0 {
 			target += "?" + req.Query.Encode()
 		}
@@ -191,7 +194,7 @@ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPl
 		headers.Set("x-session-id", sid)
 		headers.Set("Content-Type", "application/json")
 	}
-	return requestPlan{HTTP: pluginapi.HTTPRequest{Method: "POST", URL: target, Headers: headers, Body: body, WireProfile: profile}, Gift: gift, Model: model, Renamed: renamed, Credential: c, AuthID: req.AuthID}, nil
+	return requestPlan{HTTP: pluginapi.HTTPRequest{Method: "POST", URL: target, Headers: headers, Body: body, WireProfile: profile}, Gift: gift, Model: model, Renamed: renamed, Credential: c, Token: token, AuthID: req.AuthID}, nil
 }
 
 // upstreamMessageHeaders separates the downstream transport from the upstream
@@ -426,7 +429,7 @@ func execute(req pluginapi.ExecutorRequest, sender httpSender) (pluginapi.Execut
 			return pluginapi.ExecutorResponse{}, pluginabi.NewError("transport_error", "ZCode upstream transport failed", 503)
 		}
 		if resp.StatusCode == http.StatusUnauthorized && plan.Credential.KeyID != "" {
-			invalidateProjectTokenCache(plan.Credential)
+			invalidateProjectToken(plan.Credential, plan.Token)
 		}
 		d := classify(resp.StatusCode, resp.Headers, resp.Body)
 		recordRisk(plan, &d)
@@ -585,6 +588,9 @@ func openUpstreamStream(plan requestPlan, callbackID string) (string, error) {
 	if err != nil {
 		return "", pluginabi.NewError("transport_error", "ZCode upstream stream failed", 503)
 	}
+	if response.StatusCode == http.StatusUnauthorized && plan.Credential.KeyID != "" {
+		invalidateProjectToken(plan.Credential, plan.Token)
+	}
 	if response.StreamID == "" {
 		return "", pluginabi.NewError("transport_error", "ZCode upstream stream unavailable", 503)
 	}
@@ -592,9 +598,6 @@ func openUpstreamStream(plan requestPlan, callbackID string) (string, error) {
 		raw, readErr := readWholeStream(response.StreamID)
 		if readErr != nil {
 			return "", pluginabi.NewError("transport_error", "ZCode upstream stream failed", 503)
-		}
-		if response.StatusCode == http.StatusUnauthorized && plan.Credential.KeyID != "" {
-			invalidateProjectTokenCache(plan.Credential)
 		}
 		d := classify(response.StatusCode, response.Headers, raw)
 		recordRisk(plan, &d)
@@ -920,6 +923,9 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 			release()
 			return nil, pluginabi.NewError("transport_error", "ZCode upstream stream failed", 503)
 		}
+		if response.StatusCode == http.StatusUnauthorized && plan.Credential.KeyID != "" {
+			invalidateProjectToken(plan.Credential, plan.Token)
+		}
 		if response.StreamID == "" {
 			release()
 			return nil, pluginabi.NewError("transport_error", "ZCode upstream stream unavailable", 503)
@@ -965,9 +971,6 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 			}
 		}
 		if isNonStream {
-			if response.StatusCode == http.StatusUnauthorized && plan.Credential.KeyID != "" {
-				invalidateProjectTokenCache(plan.Credential)
-			}
 			d := classify(response.StatusCode, response.Headers, raw)
 			recordRisk(plan, &d)
 			if d.Retry && attempt < len(waits) {

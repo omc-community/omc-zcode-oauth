@@ -40,17 +40,13 @@ func handleResetSelection(
 	if err != nil {
 		return respond(http.StatusNotFound, map[string]string{"error": "credential unavailable"})
 	}
-	var header struct {
-		Type string `json:"type"`
+	if err := requireZCodeCredentialType(raw); err != nil {
+		return respond(resetErrorStatus(err), map[string]string{"error": err.Error()})
 	}
-	if json.Unmarshal(raw, &header) != nil || header.Type != credentialProvider {
-		return respond(http.StatusUnprocessableEntity, map[string]string{"error": "credential is not a zcode credential"})
-	}
-	result, err := quotaReset(pluginapi.QuotaResetRequest{
+	result, err := quotaResetWithKind(pluginapi.QuotaResetRequest{
 		AuthIndex:   authIndex,
 		StorageJSON: raw,
-		Metadata:    map[string]any{"reset_type": input.ResetType},
-	}, sender)
+	}, input.ResetType, sender)
 	if err != nil {
 		return respond(resetErrorStatus(err), map[string]string{"error": err.Error()})
 	}

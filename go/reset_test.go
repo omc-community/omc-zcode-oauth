@@ -46,7 +46,7 @@ func TestManualResetSelectsExpiredWindowAndPreservesCard(t *testing.T) {
 				}
 				return pluginapi.HTTPResponse{}, fmt.Errorf("unexpected request")
 			}}
-			resp, err := quotaReset(pluginapi.QuotaResetRequest{StorageJSON: storage(credential{Site: "zai", Device: "synthetic-device", Key: "synthetic-key"})}, sender)
+			resp, err := quotaReset(pluginapi.QuotaResetRequest{StorageJSON: persistedAuthJSON("zcode", credential{Site: "zai", Device: "synthetic-device", Key: "synthetic-key"})}, sender)
 			wantMsg := "FIVE HOUR quota reset"
 			if weekly {
 				wantMsg = "WEEK quota reset"
@@ -65,7 +65,7 @@ func TestManualResetDoesNotSpendBeforeExhaustion(t *testing.T) {
 		}
 		return jsonReply(`{"limits":[{"type":"TOKENS_LIMIT","unit":3,"percentage":20}]}`), nil
 	}}
-	resp, err := quotaReset(pluginapi.QuotaResetRequest{StorageJSON: storage(credential{Site: "zai", Device: "synthetic-device", Key: "synthetic-key"})}, sender)
+	resp, err := quotaReset(pluginapi.QuotaResetRequest{StorageJSON: persistedAuthJSON("zcode", credential{Site: "zai", Device: "synthetic-device", Key: "synthetic-key"})}, sender)
 	if err == nil || resp.Success || resetErrorStatus(err) != 409 {
 		t.Fatalf("expected 409 reset refusal, got resp=%+v err=%v status=%d", resp, err, resetErrorStatus(err))
 	}
@@ -88,7 +88,7 @@ func TestAutomaticResetUsesDisplayedCodingPlanWindow(t *testing.T) {
 				t.Fatalf("unexpected request: %s %s", r.Method, r.URL)
 				return pluginapi.HTTPResponse{}, nil
 			}}
-			_, err := quotaReset(pluginapi.QuotaResetRequest{StorageJSON: storage(credential{Site: "zai", Device: "synthetic-device", Key: "synthetic-key"})}, sender)
+			_, err := quotaReset(pluginapi.QuotaResetRequest{StorageJSON: persistedAuthJSON("zcode", credential{Site: "zai", Device: "synthetic-device", Key: "synthetic-key"})}, sender)
 			want := "neither the 5-hour nor weekly quota is exhausted"
 			if tc.want != "" {
 				want = "no available " + tc.want + " reset card"
@@ -143,7 +143,7 @@ func TestAccountSessionResetRejectsMissingBusinessAuthBeforeUpstreamCall(t *test
 		return pluginapi.HTTPResponse{}, nil
 	}}
 	cred := credential{Site: "zai", Device: "dev", Key: "temp", KeyID: "key-1", JWT: "jwt-1"}
-	_, err := quotaReset(pluginapi.QuotaResetRequest{StorageJSON: storage(cred)}, sender)
+	_, err := quotaReset(pluginapi.QuotaResetRequest{StorageJSON: persistedAuthJSON("zcode", cred)}, sender)
 	if err == nil || resetErrorStatus(err) != 422 {
 		t.Fatalf("expected 422 rejection, got err=%v status=%d", err, resetErrorStatus(err))
 	}
@@ -160,7 +160,7 @@ func TestCreditQuotaResetRecognizesZeroRemaining(t *testing.T) {
 		t.Fatal("unexpected redemption")
 		return pluginapi.HTTPResponse{}, nil
 	}}
-	_, err := quotaReset(pluginapi.QuotaResetRequest{StorageJSON: storage(credential{Site: "zai", Device: "synthetic-device", Key: "synthetic-key"})}, sender)
+	_, err := quotaReset(pluginapi.QuotaResetRequest{StorageJSON: persistedAuthJSON("zcode", credential{Site: "zai", Device: "synthetic-device", Key: "synthetic-key"})}, sender)
 	if err == nil || !strings.Contains(err.Error(), "no available FIVE_HOUR reset card") {
 		t.Fatalf("credit exhaustion was not recognized: %v", err)
 	}
@@ -244,21 +244,19 @@ func TestResetLocksPerCredentialOnly(t *testing.T) {
 			return jsonReply(`{"success":true}`), nil
 		}}
 		go func() {
-			_, err := quotaReset(pluginapi.QuotaResetRequest{
+			_, err := quotaResetWithKind(pluginapi.QuotaResetRequest{
 				AuthIndex:   "idx-slow",
-				StorageJSON: storage(credential{Site: "zai", UID: "uid-slow", Device: "dev", Key: "slow-key"}),
-				Metadata:    map[string]any{"reset_type": "FIVE_HOUR"},
-			}, sender)
+				StorageJSON: persistedAuthJSON("zcode", credential{Site: "zai", UID: "uid-slow", Device: "dev", Key: "slow-key"}),
+			}, "FIVE_HOUR", sender)
 			slowDone <- err
 		}()
 		<-started
 		fastDone := make(chan error, 1)
 		go func() {
-			_, err := quotaReset(pluginapi.QuotaResetRequest{
+			_, err := quotaResetWithKind(pluginapi.QuotaResetRequest{
 				AuthIndex:   "idx-fast",
-				StorageJSON: storage(credential{Site: "zai", UID: "uid-fast", Device: "dev", Key: "fast-key"}),
-				Metadata:    map[string]any{"reset_type": "FIVE_HOUR"},
-			}, sender)
+				StorageJSON: persistedAuthJSON("zcode", credential{Site: "zai", UID: "uid-fast", Device: "dev", Key: "fast-key"}),
+			}, "FIVE_HOUR", sender)
 			fastDone <- err
 		}()
 		select {
@@ -299,21 +297,20 @@ func TestResetLocksPerCredentialOnly(t *testing.T) {
 		}}
 		req := pluginapi.QuotaResetRequest{
 			AuthIndex:   "idx-same",
-			StorageJSON: storage(credential{Site: "zai", UID: "uid-same", Device: "dev", Key: "same-key"}),
-			Metadata:    map[string]any{"reset_type": "FIVE_HOUR"},
+			StorageJSON: persistedAuthJSON("zcode", credential{Site: "zai", UID: "uid-same", Device: "dev", Key: "same-key"}),
 		}
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			if _, err := quotaReset(req, sender); err != nil {
+			if _, err := quotaResetWithKind(req, "FIVE_HOUR", sender); err != nil {
 				t.Error(err)
 			}
 		}()
 		<-firstEntered
 		go func() {
 			defer wg.Done()
-			if _, err := quotaReset(req, sender); err != nil {
+			if _, err := quotaResetWithKind(req, "FIVE_HOUR", sender); err != nil {
 				t.Error(err)
 			}
 		}()
@@ -346,32 +343,51 @@ func TestQuotaResetCABIBoundaryPreservesReasonsAndStatuses(t *testing.T) {
 			wantMsg string
 		}{
 			{
+				name:    "non-zcode credential rejected",
+				req:     pluginapi.QuotaResetRequest{StorageJSON: persistedAuthJSON("claude", credential{Site: "zai", Device: "dev", Key: "k"})},
+				wantMsg: "not a zcode credential",
+			},
+			{
+				name:    "missing type rejected",
+				req:     pluginapi.QuotaResetRequest{StorageJSON: persistedAuthJSON("", credential{Site: "zai", Device: "dev", Key: "k"})},
+				wantMsg: "not a zcode credential",
+			},
+			{
 				name:    "gift credential unsupported",
-				req:     pluginapi.QuotaResetRequest{StorageJSON: storage(credential{Site: "zai", Device: "dev", JWT: "jwt"})},
+				req:     pluginapi.QuotaResetRequest{StorageJSON: persistedAuthJSON("zcode", credential{Site: "zai", Device: "dev", JWT: "jwt"})},
 				wantMsg: "personal Coding Plan",
 			},
 			{
 				name:    "team credential unsupported",
-				req:     pluginapi.QuotaResetRequest{StorageJSON: storage(credential{Site: "zai", Device: "dev", Key: "k", Org: "o", Project: "p"})},
+				req:     pluginapi.QuotaResetRequest{StorageJSON: persistedAuthJSON("zcode", credential{Site: "zai", Device: "dev", Key: "k", Org: "o", Project: "p"})},
 				wantMsg: "personal Coding Plan",
 			},
 			{
-				name:    "invalid reset type",
-				req:     pluginapi.QuotaResetRequest{StorageJSON: storage(credential{Site: "zai", Device: "dev", Key: "k"}), Metadata: map[string]any{"reset_type": "YEAR"}},
-				wantMsg: "FIVE_HOUR or WEEK",
+				name: "persisted metadata reset_type is ignored by generic quota.reset",
+				req:  pluginapi.QuotaResetRequest{StorageJSON: persistedAuthJSON("zcode", credential{Site: "zai", Device: "dev", Key: "k"}), Metadata: map[string]any{"reset_type": "WEEK"}},
+				reply: func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+					if !strings.Contains(r.URL, "/quota/limit") {
+						t.Fatalf("generic reset bypassed exhaustion check: %s", r.URL)
+					}
+					return jsonReply(`{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":40},{"type":"TOKENS_LIMIT","unit":6,"number":1,"percentage":10}]}`), nil
+				},
+				wantMsg: "neither the 5-hour nor weekly quota is exhausted",
 			},
 			{
 				name: "quota not exhausted",
-				req:  pluginapi.QuotaResetRequest{StorageJSON: storage(credential{Site: "zai", Device: "dev", Key: "k"})},
+				req:  pluginapi.QuotaResetRequest{StorageJSON: persistedAuthJSON("zcode", credential{Site: "zai", Device: "dev", Key: "k"})},
 				reply: func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 					return jsonReply(`{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":40}]}`), nil
 				},
 				wantMsg: "neither the 5-hour nor weekly quota is exhausted",
 			},
 			{
-				name: "no available card",
-				req:  pluginapi.QuotaResetRequest{StorageJSON: storage(credential{Site: "zai", Device: "dev", Key: "k"}), Metadata: map[string]any{"reset_type": "WEEK"}},
-				reply: func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+				name: "no available card for exhausted weekly window",
+				req:  pluginapi.QuotaResetRequest{StorageJSON: persistedAuthJSON("zcode", credential{Site: "zai", Device: "dev", Key: "k"})},
+				reply: func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+					if strings.Contains(r.URL, "/quota/limit") {
+						return jsonReply(`{"limits":[{"type":"TOKENS_LIMIT","unit":6,"number":1,"percentage":100}]}`), nil
+					}
 					return jsonReply(`{"fiveHourResets":[],"weekResets":[]}`), nil
 				},
 				wantMsg: "no available WEEK reset card",
@@ -406,6 +422,9 @@ func TestQuotaResetCABIBoundaryPreservesReasonsAndStatuses(t *testing.T) {
 	t.Run("upstream failure returns explicit pluginabi.Error not 500 plugin_error", func(t *testing.T) {
 		makeSender = func(string) httpSender {
 			return &fakeSender{reply: func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+				if strings.Contains(r.URL, "/quota/limit") {
+					return jsonReply(`{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":100}]}`), nil
+				}
 				if strings.Contains(r.URL, "customer-package-reset/list") {
 					return jsonReply(`{"fiveHourResets":[{"recordId":1,"grantType":"GLOBAL","available":true,"expireTime":"2099-01-01 00:00:00"}],"weekResets":[]}`), nil
 				}
@@ -414,8 +433,7 @@ func TestQuotaResetCABIBoundaryPreservesReasonsAndStatuses(t *testing.T) {
 		}
 		raw, _ := json.Marshal(rpcReset{
 			QuotaResetRequest: pluginapi.QuotaResetRequest{
-				StorageJSON: storage(credential{Site: "zai", Device: "dev", Key: "k"}),
-				Metadata:    map[string]any{"reset_type": "FIVE_HOUR"},
+				StorageJSON: persistedAuthJSON("zcode", credential{Site: "zai", Device: "dev", Key: "k"}),
 			},
 			CallbackID: "cb-reset-err",
 		})
@@ -427,4 +445,65 @@ func TestQuotaResetCABIBoundaryPreservesReasonsAndStatuses(t *testing.T) {
 			t.Fatalf("upstream error was swallowed: %+v", env.Error)
 		}
 	})
+}
+
+// Regression (P2-3): legacy permanent-key reset redemption must require an
+// explicit confirmation signal and reject empty / {} / null / success:false
+// payloads without reporting success or clearing routing cooldown.
+func TestLegacyResetConfirmationValidation(t *testing.T) {
+	cases := []struct {
+		name         string
+		body         string
+		wantOK       bool
+		wantCooldown bool
+	}{
+		{name: "empty object rejected", body: `{}`, wantOK: false},
+		{name: "null payload rejected", body: `null`, wantOK: false},
+		{name: "empty body rejected", body: ``, wantOK: false},
+		{name: "explicit success false rejected", body: `{"code":200,"success":false,"msg":"denied"}`, wantOK: false},
+		{name: "data success false with code 0 rejected", body: `{"code":0,"data":{"success":false}}`, wantOK: false},
+		{name: "code 200 with success true confirmed", body: `{"code":200,"success":true}`, wantOK: true, wantCooldown: true},
+		{name: "code 0 envelope confirmed", body: `{"code":0}`, wantOK: true, wantCooldown: true},
+		{name: "code 0 with empty object data confirmed", body: `{"code":0,"data":{}}`, wantOK: true, wantCooldown: true},
+		{name: "top-level success true confirmed", body: `{"success":true}`, wantOK: true, wantCooldown: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cooldownCleared := false
+			sender := &fakeSender{reply: func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+				if strings.Contains(r.URL, "customer-package-reset/list") {
+					return jsonReply(`{"fiveHourResets":[{"recordId":1,"grantType":"GLOBAL","available":true,"expireTime":"2099-01-01 00:00:00"}],"weekResets":[]}`), nil
+				}
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(tc.body)}, nil
+			}}
+			reqBody, _ := json.Marshal(map[string]string{"auth_index": "idx-confirm", "reset_type": "FIVE_HOUR"})
+			resp, err := handleResetSelection(
+				pluginapi.ManagementRequest{Method: "POST", Body: reqBody},
+				sender,
+				func(string) ([]byte, error) {
+					return persistedAuthJSON("zcode", credential{Site: "zai", Device: "dev", Key: "k"}), nil
+				},
+				func(string) error {
+					cooldownCleared = true
+					return nil
+				},
+			)
+			if err != nil {
+				t.Fatalf("unexpected handler error: %v", err)
+			}
+			if tc.wantOK {
+				if resp.StatusCode != 200 {
+					t.Fatalf("expected 200 for %s, got %d body=%s", tc.body, resp.StatusCode, string(resp.Body))
+				}
+			} else {
+				if resp.StatusCode != 502 {
+					t.Fatalf("expected 502 rejection for %s, got %d body=%s", tc.body, resp.StatusCode, string(resp.Body))
+				}
+			}
+			if cooldownCleared != tc.wantCooldown {
+				t.Fatalf("cooldownCleared = %v, want %v", cooldownCleared, tc.wantCooldown)
+			}
+		})
+	}
 }

@@ -358,6 +358,149 @@ func TestProjectTokenCacheBoundaryShortTTLAnd401Invalidation(t *testing.T) {
 			t.Fatalf("stream 401 invalidation failed: refreshes=%d keys=%v", refreshCalls.Load(), streamKeys)
 		}
 	})
+
+	// Regression (P1-2a): persisted token A fails 401 -> refreshes B -> B fails
+	// 401 while A is still within storage TTL -> next request must refresh C and
+	// never reuse revoked stored token A.
+	t.Run("revoked stored token A is not reused after refreshed token B also 401s", func(t *testing.T) {
+		setAuthDir(t.TempDir())
+		var refreshSeq atomic.Int32
+		var sentKeys []string
+		sender := &fakeSender{reply: func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			if strings.HasSuffix(r.URL, "/access_tokens") {
+				switch refreshSeq.Add(1) {
+				case 1:
+					return jsonReply(`{"accessToken":"token-B","expiresIn":3600}`), nil
+				case 2:
+					return jsonReply(`{"accessToken":"token-C","expiresIn":3600}`), nil
+				default:
+					return pluginapi.HTTPResponse{}, fmt.Errorf("unexpected extra refresh")
+				}
+			}
+			if strings.HasSuffix(r.URL, "/v1/messages") {
+				key := r.Headers.Get("x-api-key")
+				sentKeys = append(sentKeys, key)
+				if key == "token-A" || key == "token-B" {
+					return pluginapi.HTTPResponse{StatusCode: 401, Body: []byte(`{"error":{"type":"authentication_error","message":"revoked"}}`)}, nil
+				}
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"id":"msg_c","type":"message","content":[{"type":"text","text":"ok"}]}`)}, nil
+			}
+			return pluginapi.HTTPResponse{}, fmt.Errorf("unexpected request %s", r.URL)
+		}}
+		cred := credential{
+			Site: "zai", Device: "dev", Business: "p1-2a-biz", KeyOrg: "org", KeyProject: "proj", KeyID: "p1-2a-id",
+			Key: "token-A", KeyExpires: time.Now().Unix() + 3600,
+		}
+		req := pluginapi.ExecutorRequest{
+			AuthID: "p1-2a-auth", Model: "glm-5.3", StorageJSON: storage(cred),
+			Payload: []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
+		}
+		if _, err := execute(req, sender); err == nil {
+			t.Fatal("expected 401 for token-A")
+		}
+		if _, err := execute(req, sender); err == nil {
+			t.Fatal("expected 401 for token-B")
+		}
+		if _, err := execute(req, sender); err != nil {
+			t.Fatalf("expected success with token-C, got %v", err)
+		}
+		if refreshSeq.Load() != 2 || len(sentKeys) != 3 || sentKeys[0] != "token-A" || sentKeys[1] != "token-B" || sentKeys[2] != "token-C" {
+			t.Fatalf("unexpected token sequence: refreshes=%d keys=%v", refreshSeq.Load(), sentKeys)
+		}
+	})
+
+	// Regression (P1-2b): a delayed 401 from an older token A must NOT evict a
+	// newer cached token B.
+	t.Run("delayed 401 for old token A does not evict newer cached token B", func(t *testing.T) {
+		var refreshCalls atomic.Int32
+		sender := &fakeSender{reply: func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			n := refreshCalls.Add(1)
+			return jsonReply(fmt.Sprintf(`{"accessToken":"token-B-%d","expiresIn":3600}`, n)), nil
+		}}
+		stored := credential{
+			Site: "zai", Device: "dev", Business: "p1-2b-biz", KeyOrg: "org", KeyProject: "proj", KeyID: "p1-2b-id",
+			Key: "token-A", KeyExpires: time.Now().Unix() + 3600,
+		}
+		// Refresh token-B-1 into the cache (simulating another request refreshing
+		// while an older request using token-A was still in flight).
+		expired := stored
+		expired.KeyExpires = 1
+		if err := resolveProjectToken(sender, &expired); err != nil {
+			t.Fatal(err)
+		}
+		if expired.Key != "token-B-1" || refreshCalls.Load() != 1 {
+			t.Fatalf("expected token-B-1 cached, got key=%q refreshes=%d", expired.Key, refreshCalls.Load())
+		}
+		// Delayed 401 arrives for token-A: must blacklist token-A without evicting token-B-1.
+		invalidateProjectToken(stored, "token-A")
+
+		next := stored
+		if err := resolveProjectToken(sender, &next); err != nil {
+			t.Fatal(err)
+		}
+		if next.Key != "token-B-1" || refreshCalls.Load() != 1 {
+			t.Fatalf("delayed 401 for token-A evicted token-B-1: key=%q refreshes=%d", next.Key, refreshCalls.Load())
+		}
+	})
+
+	// Regression (P2-1): streaming 401 (both initial executeStream and replay
+	// openUpstreamStream) must invalidate the failed token BEFORE reading the
+	// error body, so a transport failure during readWholeStream does not lose
+	// invalidation.
+	t.Run("streaming 401 invalidates token even when error body read fails", func(t *testing.T) {
+		setAuthDir(t.TempDir())
+		origDo, origRead, origClose := doHostStream, readStreamChunk, closeSourceStream
+		t.Cleanup(func() {
+			doHostStream, readStreamChunk, closeSourceStream = origDo, origRead, origClose
+		})
+		var refreshCalls atomic.Int32
+		sender := &fakeSender{reply: func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			n := refreshCalls.Add(1)
+			return jsonReply(fmt.Sprintf(`{"accessToken":"stream-next-%d","expiresIn":3600}`, n)), nil
+		}}
+
+		// Initial executeStream path: 401 followed by stream read failure.
+		doHostStream = func(plan requestPlan, _ string) (hostStreamResponse, error) {
+			return hostStreamResponse{StatusCode: 401, Headers: http.Header{"Content-Type": {"application/json"}}, StreamID: "broken-401"}, nil
+		}
+		readStreamChunk = func(string) (hostReadResponse, error) {
+			return hostReadResponse{}, fmt.Errorf("stream reset mid-body")
+		}
+		closeSourceStream = func(string) {}
+
+		cred := credential{
+			Site: "zai", Device: "dev", Business: "p2-1-biz", KeyOrg: "org", KeyProject: "proj", KeyID: "p2-1-id",
+			Key: "stream-revoked-1", KeyExpires: time.Now().Unix() + 3600,
+		}
+		req := pluginapi.ExecutorRequest{
+			AuthID: "p2-1-auth", Model: "glm-5.3", StorageJSON: storage(cred),
+			Payload: []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
+		}
+		if _, err := executeStream(req, "cb", "target-1", sender); err == nil {
+			t.Fatal("expected error when 401 body read fails")
+		}
+		// Next resolve must not reuse stream-revoked-1; it must mint stream-next-1.
+		c2 := cred
+		if err := resolveProjectToken(sender, &c2); err != nil {
+			t.Fatal(err)
+		}
+		if c2.Key != "stream-next-1" || refreshCalls.Load() != 1 {
+			t.Fatalf("executeStream 401 with read error failed to invalidate token: key=%q refreshes=%d", c2.Key, refreshCalls.Load())
+		}
+
+		// Replay openUpstreamStream path: 401 for stream-next-1 followed by body read failure.
+		plan := requestPlan{Credential: c2, Token: c2.Key}
+		if _, err := openUpstreamStream(plan, "cb"); err == nil {
+			t.Fatal("expected error from openUpstreamStream on 401 body read failure")
+		}
+		c3 := cred
+		if err := resolveProjectToken(sender, &c3); err != nil {
+			t.Fatal(err)
+		}
+		if c3.Key != "stream-next-2" || refreshCalls.Load() != 2 {
+			t.Fatalf("openUpstreamStream 401 with read error failed to invalidate token: key=%q refreshes=%d", c3.Key, refreshCalls.Load())
+		}
+	})
 }
 
 func TestProjectTokenStallDoesNotBlockOtherCredentials(t *testing.T) {
@@ -489,6 +632,38 @@ func TestExecutorProjectTokenErrorsPreserveCABISemantics(t *testing.T) {
 				return pluginapi.HTTPResponse{StatusCode: 403, Body: []byte(`{"code":403,"msg":"denied"}`)}, nil
 			},
 			wantCode: "invalid_auth", wantStatus: 401,
+		},
+		{
+			name: "upstream 429 returns 429 rate_limited",
+			cred: credential{Site: "zai", Device: "dev", Key: "old", KeyID: "abi-429", KeyOrg: "org", KeyProject: "proj", Business: "biz-429", KeyExpires: 1},
+			reply: func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+				return pluginapi.HTTPResponse{StatusCode: 429, Body: []byte(`{"code":429,"msg":"too many requests"}`)}, nil
+			},
+			wantCode: "rate_limited", wantStatus: 429,
+		},
+		{
+			name: "upstream 408 returns 503 transport_error",
+			cred: credential{Site: "zai", Device: "dev", Key: "old", KeyID: "abi-408", KeyOrg: "org", KeyProject: "proj", Business: "biz-408", KeyExpires: 1},
+			reply: func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+				return pluginapi.HTTPResponse{StatusCode: 408, Body: []byte(`{"code":408,"msg":"request timeout"}`)}, nil
+			},
+			wantCode: "transport_error", wantStatus: 503,
+		},
+		{
+			name: "upstream 400 returns 502 upstream_error",
+			cred: credential{Site: "zai", Device: "dev", Key: "old", KeyID: "abi-400", KeyOrg: "org", KeyProject: "proj", Business: "biz-400", KeyExpires: 1},
+			reply: func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+				return pluginapi.HTTPResponse{StatusCode: 400, Body: []byte(`{"code":400,"msg":"bad request"}`)}, nil
+			},
+			wantCode: "upstream_error", wantStatus: 502,
+		},
+		{
+			name: "upstream 500 returns 503 transport_error",
+			cred: credential{Site: "zai", Device: "dev", Key: "old", KeyID: "abi-500", KeyOrg: "org", KeyProject: "proj", Business: "biz-500", KeyExpires: 1},
+			reply: func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+				return pluginapi.HTTPResponse{StatusCode: 500, Body: []byte(`{"code":500,"msg":"internal error"}`)}, nil
+			},
+			wantCode: "transport_error", wantStatus: 503,
 		},
 		{
 			name: "upstream 503 returns 503 transport_error",

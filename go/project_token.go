@@ -13,7 +13,11 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 )
 
-const defaultProjectTokenRefreshLead int64 = 120
+const (
+	defaultProjectTokenRefreshLead int64 = 120
+	minRejectedTokenHoldSeconds    int64 = 300
+	maxRejectedTokensPerKey              = 32
+)
 
 type projectToken struct {
 	token       string
@@ -29,13 +33,13 @@ type projectTokenFlight struct {
 
 var projectTokens = struct {
 	sync.Mutex
-	entries     map[string]projectToken
-	invalidated map[string]string
-	inFlight    map[string]*projectTokenFlight
+	entries  map[string]projectToken
+	rejected map[string]map[string]int64
+	inFlight map[string]*projectTokenFlight
 }{
-	entries:     make(map[string]projectToken),
-	invalidated: make(map[string]string),
-	inFlight:    make(map[string]*projectTokenFlight),
+	entries:  make(map[string]projectToken),
+	rejected: make(map[string]map[string]int64),
+	inFlight: make(map[string]*projectTokenFlight),
 }
 
 func projectTokenCacheKey(c credential) string {
@@ -53,16 +57,97 @@ func projectTokenRefreshLead(expiresIn int64) int64 {
 	return lead
 }
 
-func invalidateProjectTokenCache(c credential) {
+func pruneRejectedTokensLocked(now int64) {
+	for key, set := range projectTokens.rejected {
+		for tok, until := range set {
+			if until <= now {
+				delete(set, tok)
+			}
+		}
+		if len(set) == 0 {
+			delete(projectTokens.rejected, key)
+		}
+	}
+}
+
+func isTokenRejectedLocked(cacheKey, token string, now int64) bool {
+	set := projectTokens.rejected[cacheKey]
+	if len(set) == 0 {
+		return false
+	}
+	until, ok := set[token]
+	if !ok {
+		return false
+	}
+	if until <= now {
+		delete(set, token)
+		if len(set) == 0 {
+			delete(projectTokens.rejected, cacheKey)
+		}
+		return false
+	}
+	return true
+}
+
+func markTokenRejectedLocked(cacheKey, token string, expireUntil, now int64) {
+	if token == "" {
+		return
+	}
+	if expireUntil < now+minRejectedTokenHoldSeconds {
+		expireUntil = now + minRejectedTokenHoldSeconds
+	}
+	set := projectTokens.rejected[cacheKey]
+	if set == nil {
+		set = make(map[string]int64)
+		projectTokens.rejected[cacheKey] = set
+	}
+	for tok, until := range set {
+		if until <= now {
+			delete(set, tok)
+		}
+	}
+	if existing, ok := set[token]; !ok || expireUntil > existing {
+		set[token] = expireUntil
+	}
+	for len(set) > maxRejectedTokensPerKey {
+		var oldestTok string
+		var oldestUntil int64
+		for tok, until := range set {
+			if oldestTok == "" || until < oldestUntil {
+				oldestTok = tok
+				oldestUntil = until
+			}
+		}
+		delete(set, oldestTok)
+	}
+}
+
+// invalidateProjectToken records failedToken as rejected for this credential
+// until its expiry (with a minimum hold window) and evicts the cached entry
+// only if it still holds failedToken. A delayed 401 from an older token never
+// evicts a newer refreshed token, and a previously rejected persisted token
+// cannot be reused after a subsequent refresh also fails.
+func invalidateProjectToken(c credential, failedToken string) {
 	if c.KeyID == "" {
 		return
 	}
+	if failedToken == "" {
+		failedToken = c.Key
+	}
+	if failedToken == "" {
+		return
+	}
+	now := time.Now().Unix()
 	cacheKey := projectTokenCacheKey(c)
 	projectTokens.Lock()
-	delete(projectTokens.entries, cacheKey)
-	if c.Key != "" {
-		projectTokens.invalidated[cacheKey] = c.Key
+	expireUntil := c.KeyExpires
+	if entry, ok := projectTokens.entries[cacheKey]; ok && entry.token == failedToken {
+		if entry.expires > expireUntil {
+			expireUntil = entry.expires
+		}
+		delete(projectTokens.entries, cacheKey)
 	}
+	markTokenRejectedLocked(cacheKey, failedToken, expireUntil, now)
 	projectTokens.Unlock()
 }
 
@@ -102,15 +187,15 @@ func resolveProjectToken(sender httpSender, c *credential) error {
 	cacheKey := projectTokenCacheKey(*c)
 	projectTokens.Lock()
 	if cached, ok := projectTokens.entries[cacheKey]; ok {
-		if cached.token != "" && cached.expires > now+cached.refreshLead {
+		if cached.token != "" && cached.expires > now+cached.refreshLead && !isTokenRejectedLocked(cacheKey, cached.token, now) {
 			projectTokens.Unlock()
 			c.Key, c.KeyExpires = cached.token, cached.expires
 			return nil
 		}
 	}
-	// Only trust the persisted token when it has not been invalidated by an
+	// Only trust the persisted token when it has not been rejected by an
 	// upstream 401 and is still comfortably outside the default refresh window.
-	if c.Key != "" && c.KeyExpires > now+defaultProjectTokenRefreshLead && projectTokens.invalidated[cacheKey] != c.Key {
+	if c.Key != "" && c.KeyExpires > now+defaultProjectTokenRefreshLead && !isTokenRejectedLocked(cacheKey, c.Key, now) {
 		projectTokens.Unlock()
 		return nil
 	}
@@ -145,10 +230,16 @@ func resolveProjectToken(sender httpSender, c *credential) error {
 			delete(projectTokens.entries, key)
 		}
 	}
+	pruneRejectedTokensLocked(pruneNow)
 	if err == nil {
 		projectTokens.entries[cacheKey] = flight.token
-		if projectTokens.invalidated[cacheKey] != token {
-			delete(projectTokens.invalidated, cacheKey)
+		// Keep older rejected tokens (such as a revoked persisted token) in the
+		// rejected set; only clear the newly minted token if the server reissued it.
+		if set := projectTokens.rejected[cacheKey]; set != nil {
+			delete(set, token)
+			if len(set) == 0 {
+				delete(projectTokens.rejected, cacheKey)
+			}
 		}
 	}
 	delete(projectTokens.inFlight, cacheKey)
@@ -168,13 +259,18 @@ func classifyProjectTokenError(err error) error {
 	}
 	var upstream *apiError
 	if errors.As(err, &upstream) {
-		if upstream.Status == http.StatusUnauthorized || upstream.Status == http.StatusForbidden {
+		switch {
+		case upstream.Status == http.StatusUnauthorized || upstream.Status == http.StatusForbidden:
 			return pluginabi.NewError("invalid_auth", fmt.Sprintf("refresh project access token failed: %s; sign in again", upstream.Error()), http.StatusUnauthorized)
+		case upstream.Status == http.StatusTooManyRequests:
+			return pluginabi.NewError("rate_limited", fmt.Sprintf("refresh project access token rate limited: %s", upstream.Error()), http.StatusTooManyRequests)
+		case upstream.Status == http.StatusRequestTimeout || upstream.Status >= http.StatusInternalServerError:
+			return pluginabi.NewError("transport_error", fmt.Sprintf("refresh project access token failed: %s", upstream.Error()), http.StatusServiceUnavailable)
+		case upstream.Status >= 400 && upstream.Status < 500:
+			return pluginabi.NewError("upstream_error", fmt.Sprintf("refresh project access token rejected: %s", upstream.Error()), http.StatusBadGateway)
+		default:
+			return pluginabi.NewError("transport_error", fmt.Sprintf("refresh project access token failed: %s", upstream.Error()), http.StatusServiceUnavailable)
 		}
-		if upstream.Status >= 400 && upstream.Status < 500 {
-			return pluginabi.NewError("invalid_auth", fmt.Sprintf("refresh project access token rejected: %s", upstream.Error()), http.StatusUnauthorized)
-		}
-		return pluginabi.NewError("transport_error", fmt.Sprintf("refresh project access token failed: %s", upstream.Error()), http.StatusServiceUnavailable)
 	}
 	if strings.Contains(err.Error(), "invalid or disabled project access token") {
 		return pluginabi.NewError("invalid_auth", "refresh project access token: "+err.Error(), http.StatusUnauthorized)

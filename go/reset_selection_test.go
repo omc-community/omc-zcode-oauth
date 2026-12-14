@@ -197,7 +197,7 @@ func TestExplicitUnavailableWindowDoesNotUseOtherCard(t *testing.T) {
 		t.Fatal("attempted fallback or redemption")
 		return pluginapi.HTTPResponse{}, nil
 	}}
-	_, err := quotaReset(pluginapi.QuotaResetRequest{StorageJSON: storage(credential{Site: "zai", Device: "synthetic-device", Key: "synthetic-key"}), Metadata: map[string]any{"reset_type": "FIVE_HOUR"}}, sender)
+	_, err := quotaResetWithKind(pluginapi.QuotaResetRequest{StorageJSON: persistedAuthJSON("zcode", credential{Site: "zai", Device: "synthetic-device", Key: "synthetic-key"})}, "FIVE_HOUR", sender)
 	if err == nil || !strings.Contains(err.Error(), "no available FIVE_HOUR") || resetErrorStatus(err) != 409 {
 		t.Fatalf("missing selected card was not reported cleanly: err=%v status=%d", err, resetErrorStatus(err))
 	}
