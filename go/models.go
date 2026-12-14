@@ -113,6 +113,7 @@ func fetchCatalog(sender httpSender) *catalog {
 }
 func fallbackModels() []pluginapi.ModelInfo {
 	return []pluginapi.ModelInfo{
+		modelInfo("GLM-5.4", 500000, 128000, []string{"low", "high", "max"}),
 		modelInfo("GLM-5.3", 1000000, 128000, []string{"low", "high", "max"}),
 		modelInfo("GLM-5.3-Flash", 1000000, 128000, []string{"low", "high", "max"}),
 		modelInfo("GLM-5.2", 1000000, 128000, []string{"none", "high", "max"}),
