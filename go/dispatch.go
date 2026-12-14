@@ -9,7 +9,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
-var pluginVersion = "0.2.5"
+var pluginVersion = "0.2.6"
 
 var makeSender = func(callbackID string) httpSender {
 	return cpaSender{callbackID: callbackID}
